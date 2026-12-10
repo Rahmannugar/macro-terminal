@@ -4,7 +4,7 @@ metadata:
   name: traefik
   namespace: flux-system
 spec:
-  suspend: true
+  suspend: false
   interval: 30m
   timeout: 5m
   releaseName: traefik
@@ -55,14 +55,6 @@ spec:
       spec:
         type: ClusterIP
     ports:
-      web:
-        http:
-          redirections:
-            entryPoint:
-              to: websecure
-              scheme: https
-              permanent: true
-              priority: 1000000
       websecure:
         http3:
           enabled: false

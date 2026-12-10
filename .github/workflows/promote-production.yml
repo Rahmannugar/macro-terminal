@@ -31,10 +31,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CI_RUN_ID: ${{ github.event.workflow_run.id }}
-          GITOPS_BRANCH: ${{ vars.MACRO_TERMINAL_GITOPS_BRANCH || 'gitops-production' }}
         run: >-
           python3 deploy/kubernetes/flux/promote.py
           --repository "$GITHUB_REPOSITORY"
           --run-id "$CI_RUN_ID"
-          --desired-branch "$GITOPS_BRANCH"
+          --desired-branch main
           --execute

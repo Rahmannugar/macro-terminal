@@ -21,6 +21,10 @@ spec:
       app.kubernetes.io/component: {{ $component }}
   template:
     metadata:
+      {{- if ne $component "client" }}
+      annotations:
+        fluentbit.io/exclude: "true"
+      {{- end }}
       labels:
         app.kubernetes.io/name: macro-terminal
         app.kubernetes.io/instance: {{ $root.Release.Name }}

@@ -90,10 +90,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--repository", default="Rahmannugar/macro-terminal")
     parser.add_argument("--run-id", required=True, type=int)
-    parser.add_argument("--desired-branch", default="gitops-production")
+    parser.add_argument("--desired-branch", default="main")
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args()
-    if args.repository != "Rahmannugar/macro-terminal" or args.run_id <= 0 or args.desired_branch == "main":
+    if args.repository != "Rahmannugar/macro-terminal" or args.run_id <= 0 or args.desired_branch != "main":
         raise PromotionError("Unexpected repository, branch or run")
     command(["git", "check-ref-format", "refs/heads/" + args.desired_branch])
     if command(["git", "status", "--porcelain"]):
@@ -114,7 +114,7 @@ def main():
         raise PromotionError("Trusted checkout is not the successful main revision")
     command(["git", "cat-file", "-e", sha + ":deploy/kubernetes/macro-terminal/Chart.yaml"])
     reference = "refs/remotes/origin/" + args.desired_branch
-    # A missing desired-state branch requires explicit bootstrap, never automatic creation.
+    # Fetch the deployment state from main without modifying the trusted checkout.
     command(["git", "fetch", "--no-tags", "origin", f"refs/heads/{args.desired_branch}:{reference}"])
     with tempfile.TemporaryDirectory(prefix="macro-terminal-promotion-") as temporary:
         worktree = Path(temporary) / "desired"

@@ -3,10 +3,13 @@
   "kind": "HelmRelease",
   "metadata": {
     "name": "macro-terminal",
-    "namespace": "macro-terminal"
+    "namespace": "macro-terminal",
+    "annotations": {
+      "macroterminal.consumel.com/ci-run": "https://github.com/Rahmannugar/macro-terminal/actions/runs/48618659713"
+    }
   },
   "spec": {
-    "suspend": true,
+    "suspend": false,
     "interval": "5m",
     "timeout": "10m",
     "releaseName": "macro-terminal",
@@ -38,10 +41,10 @@
     },
     "values": {
       "image": {
-        "tag": "sha-0000000000000000000000000000000000000000"
+        "tag": "sha-2b4e0205d0b33be862d7c28eb0d294a961645a0d"
       },
       "worker": {
-        "enabled": false
+        "enabled": true
       }
     }
   }

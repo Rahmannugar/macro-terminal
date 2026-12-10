@@ -7,17 +7,17 @@ spec:
   interval: 1m
   url: https://github.com/Rahmannugar/macro-terminal.git
   ref:
-    branch: gitops-production
+    branch: main
 ---
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
 metadata:
-  name: macro-terminal-production
+  name: macro-terminal-cluster
   namespace: flux-system
 spec:
-  suspend: true
+  suspend: false
   interval: 5m
-  path: ./deploy/kubernetes/flux/production
+  path: ./deploy/kubernetes/flux/cluster
   prune: false
   sourceRef:
     kind: GitRepository

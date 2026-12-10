@@ -3,13 +3,16 @@
   "kind": "GitRepository",
   "metadata": {
     "name": "macro-terminal-source",
-    "namespace": "macro-terminal"
+    "namespace": "macro-terminal",
+    "annotations": {
+      "macroterminal.consumel.com/ci-run": "https://github.com/Rahmannugar/macro-terminal/actions/runs/48618659713"
+    }
   },
   "spec": {
     "interval": "1m",
     "url": "https://github.com/Rahmannugar/macro-terminal.git",
     "ref": {
-      "commit": "0000000000000000000000000000000000000000"
+      "commit": "2b4e0205d0b33be862d7c28eb0d294a961645a0d"
     }
   }
 }

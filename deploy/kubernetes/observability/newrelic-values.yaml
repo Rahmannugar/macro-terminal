@@ -24,6 +24,8 @@ nri-kube-events:
   enabled: true
 newrelic-logging:
   enabled: true
+  fluentBit:
+    k8sLoggingExclude: "true"
   resources:
     requests:
       cpu: 50m
