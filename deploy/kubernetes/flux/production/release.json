@@ -44,7 +44,7 @@
         "tag": "sha-2b4e0205d0b33be862d7c28eb0d294a961645a0d"
       },
       "worker": {
-        "enabled": false
+        "enabled": true
       }
     }
   }
