@@ -116,7 +116,7 @@
     "timeout": "5m",
     "path": "./deploy/kubernetes/flux/production",
     "prune": false,
-    "suspend": true,
+    "suspend": false,
     "sourceRef": {
       "kind": "GitRepository",
       "name": "flux-system"

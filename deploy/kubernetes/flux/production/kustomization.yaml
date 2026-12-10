@@ -3,3 +3,4 @@ kind: Kustomization
 resources:
   - source.json
   - release.json
+  - http-origin.yaml

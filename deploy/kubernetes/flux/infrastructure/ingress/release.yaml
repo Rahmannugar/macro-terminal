@@ -55,14 +55,6 @@ spec:
       spec:
         type: ClusterIP
     ports:
-      web:
-        http:
-          redirections:
-            entryPoint:
-              to: websecure
-              scheme: https
-              permanent: true
-              priority: 1000000
       websecure:
         http3:
           enabled: false
