@@ -8,7 +8,7 @@
   "spec": {
     "interval": "1m",
     "timeout": "5m",
-    "path": "./deploy/kubernetes/flux/infrastructure/ingress/cutover",
+    "path": "./deploy/kubernetes/flux/infrastructure/ingress",
     "prune": false,
     "suspend": false,
     "sourceRef": {
