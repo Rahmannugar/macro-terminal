@@ -21,7 +21,21 @@ https://excalidraw.com/#json=gNTtu36lxwijy3kd2t7Uo,SkG-HvFr6X2ghNG1eyBWyg
 - Authlier — authentication
 - Caddy — reverse proxy and static serving
 - OpenTelemetry → New Relic
-- Docker
+- Docker — application images and local development
+- K3s — single-node Kubernetes hosting
+- Helm and Flux — Kubernetes releases and deployment reconciliation
+
+## Deployment
+
+Application code and deployment templates are developed on `main`. GitHub Actions validates each revision and builds server/client images tagged with its full commit SHA. Flux runs on the K3s node and applies the release selected in the `gitops-production` branch of this same repository.
+
+`gitops-production` holds deployment state: the selected chart/image revision and activation settings. It is updated after successful CI; its deployment changes are not merged back into `main`. A Flux Kustomization groups the Kubernetes resources to reconcile, while a HelmRelease selects and configures a chart.
+
+The application chart deploys the API, client and explicitly enabled worker, with a migration Job that must succeed before application updates. PostgreSQL, Redis, Ahnlich and the OpenTelemetry Collector remain in Docker Compose and are reached over private Kubernetes Services. During cutover, the Compose worker must stop before its Kubernetes replacement starts.
+
+New Relic Kubernetes monitoring collects node/container metrics, workload state, events and pod logs. Application traces, metrics and structured logs continue through OpenTelemetry. K9s and Freelens use the private Kubernetes context for cluster inspection.
+
+The application cutover is still pending; the Compose deployment timer is disabled while Flux is configured. See [deployment operations](deploy/README.md) for the current activation and recovery controls.
 
 ## Web scraping
 
