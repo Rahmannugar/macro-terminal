@@ -8,7 +8,7 @@
   "spec": {
     "interval": "1m",
     "timeout": "5m",
-    "path": "./deploy/kubernetes/flux/infrastructure/ingress",
+    "path": "./deploy/kubernetes/flux/infrastructure/ingress/cutover",
     "prune": false,
     "suspend": false,
     "sourceRef": {
@@ -91,7 +91,7 @@
     "timeout": "5m",
     "path": "./deploy/kubernetes/flux/infrastructure/tls/production",
     "prune": false,
-    "suspend": true,
+    "suspend": false,
     "sourceRef": {
       "kind": "GitRepository",
       "name": "flux-system"
