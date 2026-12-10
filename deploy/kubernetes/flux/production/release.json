@@ -38,7 +38,7 @@
     },
     "values": {
       "image": {
-        "tag": "sha-0000000000000000000000000000000000000000"
+        "tag": "sha-c3aeb34d863f0bb32a8d2961fadd2d55053519b1"
       },
       "worker": {
         "enabled": false

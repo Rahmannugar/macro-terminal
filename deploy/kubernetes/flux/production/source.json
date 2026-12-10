@@ -9,7 +9,7 @@
     "interval": "1m",
     "url": "https://github.com/Rahmannugar/macro-terminal.git",
     "ref": {
-      "commit": "0000000000000000000000000000000000000000"
+      "commit": "c3aeb34d863f0bb32a8d2961fadd2d55053519b1"
     }
   }
 }
