@@ -1,0 +1,5 @@
+apiVersion: v2
+name: macro-terminal
+description: Macro Terminal API, worker, client, and public ingress.
+type: application
+version: 0.1.0

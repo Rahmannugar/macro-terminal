@@ -1,0 +1,39 @@
+global:
+  cluster: macro-terminal-vps
+  region: US
+  customSecretName: newrelic-license
+  customSecretLicenseKey: licenseKey
+  lowDataMode: true
+newrelic-infrastructure:
+  enabled: true
+  controlPlane:
+    enabled: false
+  kubelet:
+    config:
+      caBundlePath: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+kube-state-metrics:
+  enabled: true
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 192Mi
+nri-kube-events:
+  enabled: true
+newrelic-logging:
+  enabled: true
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 300m
+      memory: 192Mi
+nri-metadata-injection:
+  enabled: false
+newrelic-prometheus-agent:
+  enabled: false
+nri-prometheus:
+  enabled: false

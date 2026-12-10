@@ -1,0 +1,18 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: macro-terminal
+  namespace: macro-terminal
+spec:
+  secretName: macro-terminal-tls
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    name: letsencrypt-production
+    kind: Issuer
+    group: cert-manager.io
+  dnsNames:
+    - macroterminal.consumel.com
+    - api-macroterminal.consumel.com

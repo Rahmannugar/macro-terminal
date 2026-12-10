@@ -1,0 +1,33 @@
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: letsencrypt-staging
+  namespace: macro-terminal
+spec:
+  acme:
+    server: https://acme-staging-v02.api.letsencrypt.org/directory
+    privateKeySecretRef:
+      name: macro-terminal-acme-staging
+    solvers:
+      - selector:
+          dnsNames:
+            - macroterminal.consumel.com
+            - api-macroterminal.consumel.com
+        http01:
+          ingress:
+            ingressClassName: traefik
+            serviceType: ClusterIP
+            ingressTemplate:
+              metadata:
+                annotations:
+                  traefik.ingress.kubernetes.io/router.entrypoints: web
+                  traefik.ingress.kubernetes.io/router.priority: "1000001"
+            podTemplate:
+              spec:
+                resources:
+                  requests:
+                    cpu: 10m
+                    memory: 32Mi
+                  limits:
+                    cpu: 100m
+                    memory: 64Mi

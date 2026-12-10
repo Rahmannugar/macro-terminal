@@ -1,6 +1,11 @@
 #!/usr/bin/env sh
 set -eu
 
+if [ -e /var/lib/macro-terminal/compose-disabled ]; then
+  echo "Compose deployment is disabled for Kubernetes cutover"
+  exit 0
+fi
+
 cd "$(dirname "$0")/.."
 state=/var/lib/macro-terminal/deployed-sha
 response=$(curl --fail --silent --show-error --max-time 15 \

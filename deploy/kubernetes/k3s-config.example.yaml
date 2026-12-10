@@ -1,0 +1,21 @@
+# Copy to k3s-config.yaml and replace every <TAILSCALE_IPV4> before installation.
+node-name: consumel-vps
+node-ip: <TAILSCALE_IPV4>
+advertise-address: <TAILSCALE_IPV4>
+bind-address: <TAILSCALE_IPV4>
+tls-san:
+  - <TAILSCALE_IPV4>
+write-kubeconfig-mode: "0600"
+secrets-encryption: true
+cluster-cidr: 10.42.0.0/16
+service-cidr: 10.43.0.0/16
+flannel-iface: tailscale0
+disable:
+  - traefik
+  - servicelb
+  - local-storage
+kubelet-arg:
+  - address=<TAILSCALE_IPV4>
+  - fail-swap-on=false
+  - system-reserved=cpu=500m,memory=2Gi
+  - kube-reserved=cpu=250m,memory=512Mi

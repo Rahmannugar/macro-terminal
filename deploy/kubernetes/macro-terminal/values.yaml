@@ -1,0 +1,55 @@
+image:
+  server: ghcr.io/rahmannugar/macroterminal
+  client: ghcr.io/rahmannugar/macroterminal-client
+  tag: ""
+
+existingSecret: macro-terminal-runtime
+existingConfigMap: macro-terminal-runtime
+imagePullSecrets: []
+
+migration:
+  activeDeadlineSeconds: 300
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+api:
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 768Mi
+
+worker:
+  # Enable only after the Compose worker has exited.
+  enabled: false
+  resources:
+    requests:
+      cpu: 250m
+      memory: 384Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+client:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 100m
+      memory: 192Mi
+
+ingress:
+  className: traefik
+  clientHost: macroterminal.consumel.com
+  apiHost: api-macroterminal.consumel.com
+  tls:
+    enabled: true
+    secretName: macro-terminal-tls

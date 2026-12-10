@@ -1,0 +1,27 @@
+# Install source restrictions before enabling these private bindings.
+# The bind address must match the preserved production Docker bridge gateway.
+services:
+  postgres:
+    ports:
+      - target: 5432
+        published: "5432"
+        host_ip: "${MACRO_TERMINAL_DEPENDENCY_BIND_ADDRESS:?set the private Docker bridge gateway}"
+        protocol: tcp
+  redis:
+    ports:
+      - target: 6379
+        published: "6379"
+        host_ip: "${MACRO_TERMINAL_DEPENDENCY_BIND_ADDRESS:?set the private Docker bridge gateway}"
+        protocol: tcp
+  ahnlich-db:
+    ports:
+      - target: 1369
+        published: "1369"
+        host_ip: "${MACRO_TERMINAL_DEPENDENCY_BIND_ADDRESS:?set the private Docker bridge gateway}"
+        protocol: tcp
+  otel-collector:
+    ports:
+      - target: 4318
+        published: "4318"
+        host_ip: "${MACRO_TERMINAL_DEPENDENCY_BIND_ADDRESS:?set the private Docker bridge gateway}"
+        protocol: tcp

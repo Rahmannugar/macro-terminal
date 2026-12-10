@@ -37,9 +37,9 @@ tasks:
       - go run ./server/cmd/api
 
   run-worker:
-    desc: Run the Macro Terminal worker
+    desc: Run the Macro Terminal worker with health checks on port 8082
     cmds:
-      - go run ./server/cmd/worker
+      - MACRO_TERMINAL_HTTP_PORT=8082 go run ./server/cmd/worker
 
   format:
     desc: Format Go source files

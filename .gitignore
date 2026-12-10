@@ -4,3 +4,8 @@ dist/
 *.log
 .DS_Store
 /seed
+__pycache__/
+*.py[cod]
+/deploy/kubernetes/k3s-config.yaml
+
+/deploy/kubernetes/dependencies.env

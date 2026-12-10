@@ -1,0 +1,100 @@
+{{- $root := . }}
+{{- range $component := list "api" "worker" "client" }}
+{{- if or (ne $component "worker") $root.Values.worker.enabled }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $component }}
+  namespace: {{ $root.Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: macro-terminal
+    app.kubernetes.io/instance: {{ $root.Release.Name }}
+    app.kubernetes.io/component: {{ $component }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $root.Release.Name }}
+      app.kubernetes.io/component: {{ $component }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: macro-terminal
+        app.kubernetes.io/instance: {{ $root.Release.Name }}
+        app.kubernetes.io/component: {{ $component }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45
+      {{- with $root.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+        {{- if ne $component "client" }}
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        {{- end }}
+      containers:
+        - name: {{ $component }}
+          {{- if eq $component "client" }}
+          image: {{ printf "%s:%s" $root.Values.image.client $root.Values.image.tag | quote }}
+          {{- else }}
+          image: {{ printf "%s:%s" $root.Values.image.server $root.Values.image.tag | quote }}
+          args: [{{ printf "/usr/local/bin/%s" $component | quote }}]
+          envFrom:
+            - configMapRef:
+                name: {{ required "existingConfigMap is required" $root.Values.existingConfigMap }}
+            - secretRef:
+                name: {{ required "existingSecret is required" $root.Values.existingSecret }}
+          {{- end }}
+          imagePullPolicy: IfNotPresent
+          {{- if ne $component "client" }}
+          volumeMounts:
+            - name: temporary
+              mountPath: /tmp
+          {{- end }}
+          resources:
+            {{- toYaml (index $root.Values $component).resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            {{- if ne $component "client" }}
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ if eq $component "client" }}80{{ else }}8080{{ end }}
+          startupProbe:
+            httpGet:
+              path: {{ if eq $component "client" }}/healthz{{ else }}/health/live{{ end }}
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 36
+          livenessProbe:
+            httpGet:
+              path: {{ if eq $component "client" }}/healthz{{ else }}/health/live{{ end }}
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: {{ if eq $component "client" }}/healthz{{ else }}/health/ready{{ end }}
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+      {{- if ne $component "client" }}
+      volumes:
+        - name: temporary
+          emptyDir:
+            sizeLimit: 64Mi
+      {{- end }}
+{{- end }}
+{{- end }}

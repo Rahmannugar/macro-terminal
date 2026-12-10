@@ -1,0 +1,49 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dependency-check
+  namespace: macro-terminal
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  activeDeadlineSeconds: 300
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: check
+      image: postgres@sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32
+      imagePullPolicy: IfNotPresent
+      envFrom:
+        - configMapRef:
+            name: macro-terminal-runtime
+      command: ["/bin/sh", "-ec"]
+      args:
+        - |
+          pg_isready --host=postgres --port=5432 --timeout=5 \
+            --username="$MACRO_TERMINAL_DATABASE_USER" --dbname="$MACRO_TERMINAL_DATABASE_NAME"
+          response="$(printf 'PING\r\n' | nc -w 3 redis 6379)"
+          printf '%s' "$response" | grep -q '^+PONG'
+          echo 'Redis PING succeeded through Kubernetes Service'
+          nc -w 3 ahnlich-db 1369 < /dev/null > /dev/null
+          echo 'Ahnlich TCP connection succeeded through Kubernetes Service'
+          for signal in traces metrics logs; do
+            wget -q -O /dev/null --timeout=5 --header='Content-Type: application/json' \
+              --post-data='{}' "http://otel-collector:4318/v1/$signal"
+            echo "Collector accepted empty OTLP/HTTP $signal request through Kubernetes Service"
+          done
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          cpu: 100m
+          memory: 128Mi
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]

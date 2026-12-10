@@ -1,0 +1,40 @@
+name: Promote successful main CI
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: macro-terminal-production-promotion
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Promote the complete successful revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN_ID: ${{ github.event.workflow_run.id }}
+          GITOPS_BRANCH: ${{ vars.MACRO_TERMINAL_GITOPS_BRANCH || 'gitops-production' }}
+        run: >-
+          python3 deploy/kubernetes/flux/promote.py
+          --repository "$GITHUB_REPOSITORY"
+          --run-id "$CI_RUN_ID"
+          --desired-branch "$GITOPS_BRANCH"
+          --execute

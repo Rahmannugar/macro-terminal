@@ -1,0 +1,15 @@
+{
+  "apiVersion": "source.toolkit.fluxcd.io/v1",
+  "kind": "GitRepository",
+  "metadata": {
+    "name": "macro-terminal-source",
+    "namespace": "macro-terminal"
+  },
+  "spec": {
+    "interval": "1m",
+    "url": "https://github.com/Rahmannugar/macro-terminal.git",
+    "ref": {
+      "commit": "0000000000000000000000000000000000000000"
+    }
+  }
+}

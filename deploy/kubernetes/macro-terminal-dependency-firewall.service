@@ -1,0 +1,12 @@
+[Unit]
+Description=Restrict Macro Terminal Docker dependency access
+After=network-pre.target
+Before=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/macro-terminal/deploy/kubernetes/dependency-network.py install-firewall
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

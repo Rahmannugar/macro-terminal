@@ -1,0 +1,48 @@
+{
+  "apiVersion": "helm.toolkit.fluxcd.io/v2",
+  "kind": "HelmRelease",
+  "metadata": {
+    "name": "macro-terminal",
+    "namespace": "macro-terminal"
+  },
+  "spec": {
+    "suspend": true,
+    "interval": "5m",
+    "timeout": "10m",
+    "releaseName": "macro-terminal",
+    "chart": {
+      "spec": {
+        "chart": "./deploy/kubernetes/macro-terminal",
+        "sourceRef": {
+          "kind": "GitRepository",
+          "name": "macro-terminal-source"
+        },
+        "reconcileStrategy": "Revision"
+      }
+    },
+    "install": {
+      "disableWait": false,
+      "disableWaitForJobs": false,
+      "remediation": {
+        "retries": 0,
+        "remediateLastFailure": false
+      }
+    },
+    "upgrade": {
+      "disableWait": false,
+      "disableWaitForJobs": false,
+      "remediation": {
+        "retries": 0,
+        "remediateLastFailure": false
+      }
+    },
+    "values": {
+      "image": {
+        "tag": "sha-0000000000000000000000000000000000000000"
+      },
+      "worker": {
+        "enabled": false
+      }
+    }
+  }
+}

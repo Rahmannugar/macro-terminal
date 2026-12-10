@@ -112,7 +112,9 @@ Serves the whole HTTP surface: health probes, the Authlier proxy, `/api/v1/*` fo
 
 ### Worker — `server/cmd/worker`
 
-Runs every background pipeline concurrently and shuts all of them down gracefully on SIGTERM:
+Runs every background pipeline concurrently. An unexpected task exit cancels its peers and fails the process; SIGTERM drains every task within the shutdown deadline before dependency cleanup. A worker-only HTTP listener uses the configured HTTP port for `/health/live` and `/health/ready`. Readiness requires an active supervisor and a bounded PostgreSQL ping; it becomes unavailable during shutdown. Liveness does not depend on providers. These probes report lifecycle/dependency availability, not pipeline progress, and have no public Service.
+
+Background pipelines:
 
 | Pipeline | Cadence | What it does |
 |---|---|---|
@@ -223,6 +225,8 @@ Twenty-plus tables; the core graph:
 - **outbox** — the single durable job queue (types: enrichment, hydration, index, cluster, notification, webhook delivery); skip-locked claims, exponential backoff, permanent failure, reclaim of abandoned rows
 
 Migrations are forward-and-back Tern files; every migration is verified up and down before it lands.
+
+Before the Kubernetes cutover, retain a private local PostgreSQL dump and verify it by restoring into an isolated database. Application rollback must preserve the production data volume and avoid running two workers. A local dump is a recovery checkpoint, not continuous point-in-time protection.
 
 ## API conventions
 

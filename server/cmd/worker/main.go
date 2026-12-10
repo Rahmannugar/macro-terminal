@@ -58,11 +58,6 @@ const (
 	outboxChannel = "macro_terminal_outbox"
 )
 
-type workerResult struct {
-	name string
-	err  error
-}
-
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
@@ -145,8 +140,6 @@ func run() (runError error) {
 		context.Background(), syscall.SIGINT, syscall.SIGTERM,
 	)
 	defer stopSignals()
-	workerContext, stopWorkers := context.WithCancel(signalContext)
-	defer stopWorkers()
 
 	enrichmentJob := enrichment.NewJob(
 		enrichmentrepositories.NewOutboxRepository(databasePool, resourceStore),
@@ -239,75 +232,29 @@ func run() (runError error) {
 		logger,
 	)
 
-	results := make(chan workerResult, 10)
-	go func() {
-		results <- workerResult{name: "ingestion-runner", err: ingestionRunner.Run(workerContext)}
-	}()
-	go func() {
-		results <- workerResult{name: "schedule-listener", err: database.Listen(
-			workerContext,
-			logger,
-			cfg.Database.ConnectionString(),
-			scheduleChangeChannel,
-			ingestionRunner.Wake,
-		)}
-	}()
-	go func() {
-		results <- workerResult{name: "outbox-listener", err: database.Listen(
-			workerContext,
-			logger,
-			cfg.Database.ConnectionString(),
-			outboxChannel,
-			func() {
+	tasks := []workerTask{
+		{name: "ingestion-runner", run: ingestionRunner.Run},
+		{name: "schedule-listener", run: func(ctx context.Context) error {
+			return database.Listen(ctx, logger, cfg.Database.ConnectionString(), scheduleChangeChannel, ingestionRunner.Wake)
+		}},
+		{name: "outbox-listener", run: func(ctx context.Context) error {
+			return database.Listen(ctx, logger, cfg.Database.ConnectionString(), outboxChannel, func() {
 				enrichmentJob.Wake()
 				indexingJob.Wake()
 				clusteringJob.Wake()
 				notificationJob.Wake()
 				hydrationJob.Wake()
 				emailJob.Wake()
-			},
-		)}
-	}()
-	go func() {
-		results <- workerResult{name: "enrichment-job", err: enrichmentJob.Run(workerContext)}
-	}()
-	go func() {
-		results <- workerResult{name: "indexing-job", err: indexingJob.Run(workerContext)}
-	}()
-	go func() {
-		results <- workerResult{name: "clustering-job", err: clusteringJob.Run(workerContext)}
-	}()
-	go func() {
-		results <- workerResult{name: "notification-job", err: notificationJob.Run(workerContext)}
-	}()
-	go func() {
-		results <- workerResult{name: "hydration-job", err: hydrationJob.Run(workerContext)}
-	}()
-	go func() {
-		results <- workerResult{name: "email-delivery-job", err: emailJob.Run(workerContext)}
-	}()
-	go func() {
-		results <- workerResult{name: "backfill-job", err: backfillJob.Run(workerContext)}
-	}()
-	go func() {
-		results <- workerResult{name: "retention-job", err: retentionJob.Run(workerContext)}
-	}()
-	logger.Info("worker started", "jobs", 11)
-
-	<-workerContext.Done()
-	stopWorkers()
-	shutdownTimer := time.NewTimer(shutdownTimeout)
-	defer shutdownTimer.Stop()
-	for completed := 0; completed < 10; completed++ {
-		select {
-		case result := <-results:
-			if result.err != nil && !errors.Is(result.err, context.Canceled) {
-				return fmt.Errorf("%s stopped: %w", result.name, result.err)
-			}
-		case <-shutdownTimer.C:
-			return fmt.Errorf("worker shutdown timed out after %s", shutdownTimeout)
-		}
+			})
+		}},
+		{name: "enrichment-job", run: enrichmentJob.Run},
+		{name: "indexing-job", run: indexingJob.Run},
+		{name: "clustering-job", run: clusteringJob.Run},
+		{name: "notification-job", run: notificationJob.Run},
+		{name: "hydration-job", run: hydrationJob.Run},
+		{name: "email-delivery-job", run: emailJob.Run},
+		{name: "backfill-job", run: backfillJob.Run},
+		{name: "retention-job", run: retentionJob.Run},
 	}
-	logger.Info("worker shutdown completed")
-	return runError
+	return serveWorker(signalContext, cfg.HTTP.Address(), tasks, databasePool, shutdownTimeout, logger)
 }

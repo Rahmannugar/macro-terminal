@@ -1,0 +1,13 @@
+# Activate only after the production Docker client has released the host ports.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: traefik
+  namespace: flux-system
+spec:
+  values:
+    ports:
+      web:
+        hostPort: 80
+      websecure:
+        hostPort: 443
