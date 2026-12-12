@@ -43,6 +43,16 @@
       "image": {
         "tag": "sha-f2be8e7faf2acd1112a3486db3f77a7c2fc2ffb1"
       },
+      "api": {
+        "resources": {
+          "requests": {
+            "cpu": "1"
+          },
+          "limits": {
+            "cpu": "2"
+          }
+        }
+      },
       "worker": {
         "enabled": true
       }
