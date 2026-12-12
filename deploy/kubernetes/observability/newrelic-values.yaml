@@ -11,6 +11,15 @@ newrelic-infrastructure:
   kubelet:
     config:
       caBundlePath: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+  ksm:
+    ksm:
+      resources:
+        requests:
+          cpu: 25m
+    forwarder:
+      resources:
+        requests:
+          cpu: 25m
 kube-state-metrics:
   enabled: true
   resources:

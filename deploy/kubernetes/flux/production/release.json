@@ -54,7 +54,22 @@
         }
       },
       "worker": {
-        "enabled": true
+        "enabled": true,
+        "resources": {
+          "requests": {
+            "cpu": "1"
+          },
+          "limits": {
+            "cpu": "2"
+          }
+        }
+      },
+      "client": {
+        "resources": {
+          "limits": {
+            "cpu": "250m"
+          }
+        }
       }
     }
   }
