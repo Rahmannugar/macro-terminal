@@ -5,14 +5,14 @@
     "name": "macro-terminal-source",
     "namespace": "macro-terminal",
     "annotations": {
-      "macroterminal.consumel.com/ci-run": "https://github.com/Rahmannugar/macro-terminal/actions/runs/48621278408"
+      "macroterminal.consumel.com/ci-run": "https://github.com/Rahmannugar/macro-terminal/actions/runs/48977906977"
     }
   },
   "spec": {
     "interval": "1m",
     "url": "https://github.com/Rahmannugar/macro-terminal.git",
     "ref": {
-      "commit": "f2be8e7faf2acd1112a3486db3f77a7c2fc2ffb1"
+      "commit": "b8f64b2c8226c93826df5253affeceab1badac97"
     }
   }
 }
