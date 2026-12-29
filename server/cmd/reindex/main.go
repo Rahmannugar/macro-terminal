@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/database"
 	"github.com/Rahmannugar/macro-terminal/server/internal/vector"
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -38,11 +41,15 @@ func main() {
 
 func run() error {
 	prepare := flag.Bool("prepare-bge", false, "Populate the BGE store without changing jobs")
+	parallel := flag.Int("prepare-parallel", 1, "Concurrent BGE preparation pages (1–4)")
 	verify := flag.Bool("verify-bge", false, "Check BGE coverage without writing vectors or jobs")
 	release := flag.Bool("release-gemini", false, "Make pending Gemini embedding pauses eligible now")
 	flag.Parse()
 	if flag.NArg() != 0 || (*prepare && (*verify || *release)) || (*verify && *release) {
 		return fmt.Errorf("choose one reindex operation")
+	}
+	if *parallel < 1 || *parallel > 4 || (!*prepare && *parallel != 1) {
+		return fmt.Errorf("prepare-parallel requires prepare-bge and a value from 1 to 4")
 	}
 	cfg, err := config.Load()
 	if err != nil {
@@ -62,7 +69,7 @@ func run() error {
 
 	repository := indexingrepositories.NewOutboxRepository(pool)
 	if *prepare || *verify {
-		return checkBGE(root, cfg, repository, *verify)
+		return checkBGE(root, cfg, repository, *verify, *parallel)
 	}
 	if *release {
 		n, err := repository.ReleaseEmbeddingPauses(ctx)
@@ -98,7 +105,7 @@ func run() error {
 	return nil
 }
 
-func checkBGE(ctx context.Context, cfg config.Config, repo *indexingrepositories.OutboxRepository, verifyOnly bool) error {
+func checkBGE(ctx context.Context, cfg config.Config, repo *indexingrepositories.OutboxRepository, verifyOnly bool, parallel int) error {
 	if cfg.Ahnlich.AIAddr == "" || cfg.Ahnlich.DBAddr == "" {
 		return fmt.Errorf("both Ahnlich addresses are required")
 	}
@@ -112,11 +119,15 @@ func checkBGE(ctx context.Context, cfg config.Config, repo *indexingrepositories
 		return err
 	}
 	var cursor uuid.UUID
-	var indexed, reused, missing int
+	var inspected, pending atomic.Int64
+	group, pageCtx := errgroup.WithContext(ctx)
+	group.SetLimit(parallel)
+	var scanErr error
 	for {
-		rows, err := repo.ArticlesForRebuild(ctx, cursor, int32(cfg.Worker.Indexing))
+		rows, err := repo.ArticlesForRebuild(pageCtx, cursor, int32(min(cfg.Worker.Indexing, 50)))
 		if err != nil {
-			return err
+			scanErr = err
+			break
 		}
 		if len(rows) == 0 {
 			break
@@ -129,26 +140,35 @@ func checkBGE(ctx context.Context, cfg config.Config, repo *indexingrepositories
 			}
 			page = append(page, article)
 		}
-		pending, err := checkPage(ctx, client, page, verifyOnly)
-		if err != nil {
+		group.Go(func() error {
+			if err := pageCtx.Err(); err != nil {
+				return err
+			}
+			count, err := checkPage(pageCtx, client, page, verifyOnly)
+			if err == nil {
+				inspected.Add(int64(len(page)))
+				pending.Add(int64(count))
+			}
 			return err
-		}
-		reused += len(page) - pending
-		if verifyOnly {
-			missing += pending
-		} else {
-			indexed += pending
-		}
+		})
 		cursor = rows[len(rows)-1].ID
 	}
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	if scanErr != nil {
+		return scanErr
+	}
+	total, count := inspected.Load(), pending.Load()
+	reused := total - count
 	if verifyOnly {
-		slog.InfoContext(ctx, "Checked BGE vectors for enriched articles", "articles", reused+missing, "current", reused, "missing", missing)
-		if missing > 0 {
-			return fmt.Errorf("%d retained enriched articles lack a current BGE vector", missing)
+		slog.InfoContext(ctx, "Checked BGE vectors for enriched articles", "articles", total, "current", reused, "missing", count)
+		if count > 0 {
+			return fmt.Errorf("%d retained enriched articles lack a current BGE vector", count)
 		}
 		return nil
 	}
-	slog.InfoContext(ctx, "Prepared BGE vectors for enriched articles", "articles", indexed+reused, "indexed", indexed, "reused", reused)
+	slog.InfoContext(ctx, "Prepared BGE vectors for enriched articles", "articles", total, "indexed", count, "reused", reused)
 	return nil
 }
 
@@ -204,6 +224,9 @@ func checkPage(ctx context.Context, client vector.Client, page []vector.Article,
 func retryDelay(err error) (time.Duration, bool) {
 	if pause, ok := circuitbreaker.Paused(err); ok {
 		return pause.After, true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return 0, true
 	}
 	switch status.Code(err) {
 	case codes.DeadlineExceeded, codes.Unavailable, codes.Internal:

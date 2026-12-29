@@ -90,23 +90,19 @@ func (store *ahnlichStore) StoreArticles(ctx context.Context, articles []Article
 	for index, article := range articles {
 		inputs[index] = embedInput(article)
 	}
-	errs := make([]error, len(articles))
 	vectors, err := store.embedder.EmbedBatch(ctx, inputs)
 	if err != nil {
 		return nil, err
 	}
+	embedded := time.Now()
 	chunkCtx, cancel := context.WithTimeout(ctx, requestWindow)
 	defer cancel()
 	if err = store.ensureStore(chunkCtx, uint32(len(vectors[0]))); err != nil {
 		return nil, err
 	}
-	for i, article := range articles {
-		if article.IndexStartedAt.IsZero() {
-			article.IndexStartedAt = started
-		}
-		errs[i] = store.storeVector(chunkCtx, article, vectors[i])
-	}
-	slog.InfoContext(ctx, "Embedding batch completed", "event", "embedding.batch_completed", "articles", len(articles), "duration_ms", time.Since(started).Milliseconds())
+	errs := store.storeVectors(chunkCtx, articles, vectors, started)
+	slog.InfoContext(ctx, "Embedding batch completed", "event", "embedding.batch_completed", "articles", len(articles), "duration_ms", time.Since(started).Milliseconds(),
+		"inference_ms", embedded.Sub(started).Milliseconds(), "database_ms", time.Since(embedded).Milliseconds())
 	return errs, nil
 }
 
@@ -141,11 +137,7 @@ func (store *ahnlichStore) CurrentArticleVectors(ctx context.Context, articles [
 			}
 			return nil, fmt.Errorf("check current article vectors: %w", err)
 		}
-		entries := make(map[string][]*keyval.DbStoreEntry, len(batch))
-		for _, entry := range result.GetEntries() {
-			id := storeValueString(entry.GetValue(), articleIDKey)
-			entries[id] = append(entries[id], entry)
-		}
+		entries := vectorsByArticle(result.GetEntries())
 		for _, article := range batch {
 			current[article.ID] = currentVector(entries[article.ID.String()], article)
 		}
@@ -166,36 +158,80 @@ func (store *ahnlichStore) articleStoreMissing(ctx context.Context) bool {
 	return true
 }
 
-func (store *ahnlichStore) storeVector(ctx context.Context, article Article, vector []float32) error {
-	condition := articleCondition(article.ID)
-	existing, err := store.client.GetPred(ctx, &dbquery.GetPred{
-		Store:     articleStore,
-		Condition: condition,
-	})
-	if err != nil {
-		return fmt.Errorf("look up existing article vector: %w", err)
+func (store *ahnlichStore) storeVectors(ctx context.Context, articles []Article, vectors [][]float32, started time.Time) []error {
+	errs := make([]error, len(articles))
+	for offset := 0; offset < len(articles); offset += 50 {
+		end := min(offset+50, len(articles))
+		if err := store.writeVectorBatch(ctx, articles[offset:end], vectors[offset:end], errs[offset:end], started); err != nil {
+			for i := offset; i < end; i++ {
+				if errs[i] == nil {
+					errs[i] = err
+				}
+			}
+		}
 	}
-	version := article.IndexStartedAt.UTC().Format(indexVersionFormat)
-	if newest := newestVector(existing.GetEntries()); newest != nil && storeValueString(newest.Value, indexVersionKey) > version {
-		return ErrSuperseded
-	}
+	return errs
+}
 
-	_, err = store.client.Set(ctx, &dbquery.Set{
-		Store: articleStore,
-		Inputs: []*keyval.DbStoreEntry{{
-			Key: &keyval.StoreKey{Key: vector},
+func (store *ahnlichStore) writeVectorBatch(ctx context.Context, articles []Article, vectors [][]float32, errs []error, started time.Time) error {
+	ids := make([]uuid.UUID, len(articles))
+	for i, article := range articles {
+		ids[i] = article.ID
+	}
+	existing, err := store.client.GetPred(ctx, &dbquery.GetPred{Store: articleStore, Condition: articleIDsCondition(ids)})
+	if err != nil {
+		return fmt.Errorf("look up existing article vectors: %w", err)
+	}
+	entries := vectorsByArticle(existing.GetEntries())
+	writes := make([]*keyval.DbStoreEntry, 0, len(articles))
+	versions := make([]string, len(articles))
+	for i, article := range articles {
+		attempt := article.IndexStartedAt
+		if attempt.IsZero() {
+			attempt = started
+		}
+		version := attempt.UTC().Format(indexVersionFormat)
+		if newest := newestVector(entries[article.ID.String()]); newest != nil && storeValueString(newest.Value, indexVersionKey) > version {
+			errs[i] = ErrSuperseded
+			continue
+		}
+		versions[i] = version
+		writes = append(writes, &keyval.DbStoreEntry{
+			Key: &keyval.StoreKey{Key: vectors[i]},
 			Value: &keyval.StoreValue{Value: map[string]*metadata.MetadataValue{
 				articleIDKey:        metadataValue(article.ID.String()),
 				publishedAtKey:      metadataValue(formatPublishedAt(article.PublishedAt)),
 				indexVersionKey:     metadataValue(version),
 				inputFingerprintKey: metadataValue(articleFingerprint(article)),
 			}},
-		}},
-	})
-	if err != nil {
-		return fmt.Errorf("store article vector: %w", err)
+		})
 	}
-	for _, entry := range existing.GetEntries() {
+	if len(writes) == 0 {
+		return nil
+	}
+	if _, err := store.client.Set(ctx, &dbquery.Set{Store: articleStore, Inputs: writes}); err != nil {
+		return fmt.Errorf("store article vectors: %w", err)
+	}
+	for i, article := range articles {
+		if errs[i] == nil {
+			errs[i] = store.deleteOlderVectors(ctx, article.ID, versions[i], vectors[i], entries[article.ID.String()])
+		}
+	}
+	return nil
+}
+
+func vectorsByArticle(entries []*keyval.DbStoreEntry) map[string][]*keyval.DbStoreEntry {
+	byArticle := make(map[string][]*keyval.DbStoreEntry, len(entries))
+	for _, entry := range entries {
+		id := storeValueString(entry.GetValue(), articleIDKey)
+		byArticle[id] = append(byArticle[id], entry)
+	}
+	return byArticle
+}
+
+func (store *ahnlichStore) deleteOlderVectors(ctx context.Context, id uuid.UUID, version string, vector []float32, existing []*keyval.DbStoreEntry) error {
+	condition := articleCondition(id)
+	for _, entry := range existing {
 		previous := storeValueString(entry.GetValue(), indexVersionKey)
 		if previous == "" || previous >= version || slices.Equal(entry.GetKey().GetKey(), vector) {
 			continue

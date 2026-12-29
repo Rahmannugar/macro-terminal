@@ -23,6 +23,7 @@ type testDB struct {
 	existing []*keyval.DbStoreEntry
 	searched []float32
 	stored   int
+	inputs   []*keyval.DbStoreEntry
 	setError error
 	deleted  []*dbquery.DelPred
 }
@@ -43,8 +44,9 @@ func (*testDB) GetStore(context.Context, *dbquery.GetStore, ...grpc.CallOption) 
 func (*testDB) CreatePredIndex(context.Context, *dbquery.CreatePredIndex, ...grpc.CallOption) (*dbserver.CreateIndex, error) {
 	return &dbserver.CreateIndex{}, nil
 }
-func (db *testDB) Set(context.Context, *dbquery.Set, ...grpc.CallOption) (*dbserver.Set, error) {
+func (db *testDB) Set(_ context.Context, request *dbquery.Set, _ ...grpc.CallOption) (*dbserver.Set, error) {
 	db.stored++
+	db.inputs = request.Inputs
 	return &dbserver.Set{}, db.setError
 }
 
@@ -84,17 +86,19 @@ func TestIndexReconciliationAndVersionGuard(t *testing.T) {
 	if exists, err := store.HasCurrentVector(t.Context(), old); err != nil || exists {
 		t.Fatalf("old vector = %v, %v", exists, err)
 	}
-	if err := store.storeVector(t.Context(), old, []float32{1, 0}); !errors.Is(err, ErrSuperseded) || db.stored != 0 {
+	if err := store.storeVectors(t.Context(), []Article{old}, [][]float32{{1, 0}}, time.Now())[0]; !errors.Is(err, ErrSuperseded) || db.stored != 0 {
 		t.Fatalf("superseded write = %v, set count = %d", err, db.stored)
 	}
 	db.existing = []*keyval.DbStoreEntry{entry(old)}
 	db.setError = errors.New("store unavailable")
-	if err := store.storeVector(t.Context(), current, []float32{1, 0}); err == nil || len(db.deleted) != 0 {
+	if err := store.storeVectors(t.Context(), []Article{current}, [][]float32{{1, 0}}, time.Now())[0]; err == nil || len(db.deleted) != 0 {
 		t.Fatalf("failed replacement = %v, delete count = %d", err, len(db.deleted))
 	}
 	db.setError = nil
-	if err := store.storeVector(t.Context(), current, []float32{1, 0}); err != nil || len(db.deleted) != 1 {
-		t.Fatalf("successful replacement = %v, delete count = %d", err, len(db.deleted))
+	before := db.stored
+	errs := store.storeVectors(t.Context(), []Article{current, other}, [][]float32{{1, 0}, {0, 1}}, time.Now())
+	if errs[0] != nil || errs[1] != nil || db.stored != before+1 || len(db.inputs) != 2 || len(db.deleted) != 1 {
+		t.Fatalf("replacement = %v, calls = %d, inputs = %d, deletes = %d", errs, db.stored-before, len(db.inputs), len(db.deleted))
 	}
 	version := db.deleted[0].Condition.GetAnd().GetRight().GetValue().GetEquals().GetValue().GetRawString()
 	if version != old.IndexStartedAt.UTC().Format(indexVersionFormat) {
