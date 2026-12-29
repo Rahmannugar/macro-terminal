@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/knadh/koanf/parsers/dotenv"
 	koanfenv "github.com/knadh/koanf/providers/env/v2"
@@ -23,7 +24,6 @@ const (
 	defaultPostgresPort       = 5432
 	defaultAIModel            = "gemini-3.1-flash-lite"
 	defaultExplanationModel   = "gemini-3.5-flash-lite"
-	defaultEmbeddingModel     = "gemini-embedding-001"
 	defaultBackfillDailyDays  = 1825
 	defaultBackfillMinuteDays = 30
 	// Retention keeps six months of articles by default; older articles and
@@ -39,7 +39,21 @@ const (
 	EnvironmentProduction  Environment = "production"
 )
 
+type Worker struct {
+	Enqueue, Claim                                                            int32
+	Hydration, Clustering, Enrichment, Indexing                               int
+	EnrichmentTimeout, HydrationTimeout, IndexingTimeout, ClusteringTimeout   time.Duration
+	NotificationFanOutTimeout                                                 time.Duration
+	WebhookDeliveryTimeout                                                    time.Duration
+	EmailDeliveryTimeout, IngestionTimeout, BackfillTimeout, RetentionTimeout time.Duration
+}
+
+func DefaultWorker() Worker {
+	return Worker{Enqueue: 100, Claim: 200, Hydration: 50, Clustering: 50, Enrichment: 10, Indexing: 10, EnrichmentTimeout: 2 * time.Minute, HydrationTimeout: 2 * time.Minute, IndexingTimeout: 2 * time.Minute, ClusteringTimeout: 2 * time.Minute, WebhookDeliveryTimeout: 45 * time.Second, EmailDeliveryTimeout: 45 * time.Second, IngestionTimeout: 2 * time.Minute, BackfillTimeout: 2 * time.Minute, RetentionTimeout: 2 * time.Minute, NotificationFanOutTimeout: 2 * time.Minute}
+}
+
 type Config struct {
+	Worker      Worker
 	Environment Environment
 	HTTP        HTTP
 	Database    Database
@@ -90,10 +104,10 @@ type AI struct {
 	BackupAPIKey     string
 	Model            string
 	ExplanationModel string
-	EmbeddingModel   string
 }
 
 type Ahnlich struct {
+	AIAddr string
 	DBAddr string
 }
 
@@ -113,7 +127,48 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	limits := DefaultWorker()
+	for key, timeout := range map[string]*time.Duration{
+		"worker.enrichment_timeout":          &limits.EnrichmentTimeout,
+		"worker.hydration_timeout":           &limits.HydrationTimeout,
+		"worker.indexing_timeout":            &limits.IndexingTimeout,
+		"worker.clustering_timeout":          &limits.ClusteringTimeout,
+		"worker.notification_fanout_timeout": &limits.NotificationFanOutTimeout,
+		"worker.webhook_delivery_timeout":    &limits.WebhookDeliveryTimeout,
+		"worker.email_delivery_timeout":      &limits.EmailDeliveryTimeout,
+		"worker.ingestion_timeout":           &limits.IngestionTimeout,
+		"worker.backfill_timeout":            &limits.BackfillTimeout,
+		"worker.retention_timeout":           &limits.RetentionTimeout,
+	} {
+		if raw := strings.TrimSpace(k.String(key)); raw != "" {
+			value, err := time.ParseDuration(raw)
+			if err != nil || value <= 0 {
+				return Config{}, fmt.Errorf("%s must be a positive duration", key)
+			}
+			*timeout = value
+		}
+	}
+	for _, setting := range []struct {
+		key string
+		set func(int)
+	}{
+		{"enqueue_batch", func(n int) { limits.Enqueue = int32(n) }},
+		{"claim_batch", func(n int) { limits.Claim = int32(n) }},
+		{"hydration_concurrency", func(n int) { limits.Hydration = n }},
+		{"clustering_concurrency", func(n int) { limits.Clustering = n }},
+		{"enrichment_batch", func(n int) { limits.Enrichment = n }},
+		{"indexing_batch", func(n int) { limits.Indexing = n }},
+	} {
+		if raw := strings.TrimSpace(k.String("worker." + setting.key)); raw != "" {
+			n, err := strconv.ParseInt(raw, 10, 32)
+			if err != nil || n < 1 {
+				return Config{}, fmt.Errorf("worker.%s must be a positive integer", setting.key)
+			}
+			setting.set(int(n))
+		}
+	}
 	cfg := Config{
+		Worker:      limits,
 		Environment: EnvironmentDevelopment,
 		HTTP: HTTP{
 			Port: defaultHTTPPort,
@@ -162,6 +217,7 @@ func Load() (Config, error) {
 		cfg.Database.WorkerPoolMax = int32(value)
 	}
 	cfg.Redis.URL = k.String("redis.url")
+	cfg.Ahnlich.AIAddr = strings.TrimSpace(k.String("ahnlich.ai_addr"))
 	cfg.Ahnlich.DBAddr = strings.TrimSpace(k.String("ahnlich.db_addr"))
 	cfg.Auth.BaseURL = k.String("auth.base_url")
 	cfg.Auth.ClientBaseURL = k.String("auth.client_base_url")
@@ -186,10 +242,7 @@ func Load() (Config, error) {
 	if model := strings.TrimSpace(k.String("ai.explanation_model")); model != "" {
 		cfg.AI.ExplanationModel = model
 	}
-	cfg.AI.EmbeddingModel = defaultEmbeddingModel
-	if model := strings.TrimSpace(k.String("ai.embedding_model")); model != "" {
-		cfg.AI.EmbeddingModel = model
-	}
+
 	cfg.Backfill.DailyDays = defaultBackfillDailyDays
 	if days := strings.TrimSpace(k.String("backfill.daily_days")); days != "" {
 		value, err := strconv.Atoi(days)

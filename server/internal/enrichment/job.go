@@ -9,16 +9,17 @@ import (
 	"time"
 
 	"github.com/Rahmannugar/macro-terminal/server/internal/ai"
+	"github.com/Rahmannugar/macro-terminal/server/internal/config"
 	"github.com/Rahmannugar/macro-terminal/server/internal/enrichment/models"
 	entitymodels "github.com/Rahmannugar/macro-terminal/server/internal/entities/models"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/telemetry"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
 const (
 	cycleInterval  = 30 * time.Second
-	enqueueLimit   = 16
-	batchSize      = 10
 	maxAttempts    = 8
 	maxCauseLength = 500
 )
@@ -26,13 +27,15 @@ const (
 type Repository interface {
 	EnqueueMissingArticles(ctx context.Context, limit int32) (int64, error)
 	ReclaimStaleEnrichmentJobs(ctx context.Context) (int64, error)
-	ClaimBatch(ctx context.Context, limit int32) ([]models.ClaimedJob, error)
-	Complete(ctx context.Context, id uuid.UUID) error
-	Fail(ctx context.Context, id uuid.UUID, maxAttempts int32, cause string) error
-	Defer(ctx context.Context, id uuid.UUID, delay time.Duration, cause string) error
-	FailPermanently(ctx context.Context, id uuid.UUID, cause string) error
+	ClaimBatch(ctx context.Context, limit int32, timeout time.Duration) ([]models.ClaimedJob, error)
+	Heartbeat(ctx context.Context, attemptID uuid.UUID) error
+	Complete(ctx context.Context, work models.ClaimedJob) error
+	Fail(ctx context.Context, work models.ClaimedJob, maxAttempts int32, cause string) error
+	Defer(ctx context.Context, work models.ClaimedJob, delay time.Duration, cause string) error
+	FailPermanently(ctx context.Context, work models.ClaimedJob, cause string) error
 	Article(ctx context.Context, id uuid.UUID) (models.Article, error)
-	StoreEnrichment(ctx context.Context, articleID uuid.UUID, model string, result json.RawMessage) (bool, error)
+	ArticleEnrichment(ctx context.Context, articleID uuid.UUID) (models.StoredEnrichment, bool, error)
+	CommitEnrichment(ctx context.Context, work models.ClaimedJob, model string, result json.RawMessage) (bool, error)
 }
 
 type EntityLister interface {
@@ -40,6 +43,7 @@ type EntityLister interface {
 }
 
 type Job struct {
+	Limits     config.Worker
 	repository Repository
 	entities   EntityLister
 	enricher   ai.Enricher
@@ -58,6 +62,7 @@ func NewJob(
 	logger *slog.Logger,
 ) *Job {
 	return &Job{
+		Limits:     config.DefaultWorker(),
 		repository: repository,
 		entities:   entities,
 		enricher:   enricher,
@@ -85,6 +90,7 @@ func (job *Job) Run(ctx context.Context) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}
+	job.Wake()
 	ticker := time.NewTicker(cycleInterval)
 	defer ticker.Stop()
 	for {
@@ -124,11 +130,14 @@ func (job *Job) cycle(ctx context.Context) error {
 	}
 	stats.reclaimed = reclaimed
 
-	enqueued, err := job.repository.EnqueueMissingArticles(ctx, enqueueLimit)
+	enqueued, err := job.repository.EnqueueMissingArticles(ctx, job.Limits.Enqueue)
 	if err != nil {
 		return err
 	}
 	stats.enqueued = enqueued
+	if enqueued == int64(job.Limits.Enqueue) {
+		job.Wake()
+	}
 	if enqueued > 0 {
 		job.logger.InfoContext(ctx,
 			"Queued articles awaiting enrichment",
@@ -142,19 +151,41 @@ func (job *Job) cycle(ctx context.Context) error {
 		return err
 	}
 
-	claimed, err := job.repository.ClaimBatch(ctx, batchSize)
-	if err != nil {
-		return err
-	}
-	stats.claimed = len(claimed)
-	if len(claimed) == 0 {
-		if stats.reclaimed > 0 {
-			job.logCycle(ctx, &stats)
+	processed := 0
+	for processed < int(job.Limits.Claim) {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		return nil
+		limit := min(int(job.Limits.Claim)-processed, job.Limits.Enrichment)
+		claimed, err := job.repository.ClaimBatch(ctx, int32(limit), job.Limits.EnrichmentTimeout)
+		if err != nil {
+			return err
+		}
+		if len(claimed) == 0 {
+			if stats.reclaimed > 0 {
+				job.logCycle(ctx, &stats)
+			}
+			return nil
+		}
+		stats.claimed = len(claimed)
+		started := time.Now()
+		err = joblease.Run(ctx, job.Limits.EnrichmentTimeout, func(ctx context.Context) error {
+			return job.repository.Heartbeat(ctx, claimed[0].AttemptID)
+		}, func(ctx context.Context) error {
+			return job.processBatch(ctx, claimed, known, codes, &stats)
+		})
+		telemetry.Processed(ctx, "enrichment", started, len(claimed))
+		if err != nil {
+			return err
+		}
+		if len(claimed) < limit {
+			return nil
+		}
+		processed += len(claimed)
+		stats = cycleStats{}
 	}
-
-	return job.processBatch(ctx, claimed, known, codes, &stats)
+	job.Wake()
+	return nil
 }
 
 type pendingWork struct {
@@ -173,6 +204,25 @@ func (job *Job) processBatch(
 ) error {
 	articles := make([]pendingWork, 0, len(claimed))
 	for _, work := range claimed {
+		_, exists, err := job.repository.ArticleEnrichment(ctx, work.ArticleID)
+		if err != nil {
+			return err
+		}
+		if exists {
+			if err := job.repository.Complete(ctx, work); err != nil {
+				return err
+			}
+			stats.skippedExisting++
+			telemetry.Transition(ctx, "enrichment", "reconciled", 1)
+			continue
+		}
+		if work.Attempts > maxAttempts {
+			if err := job.repository.FailPermanently(ctx, work, "enrichment attempt budget exhausted after interrupted execution"); err != nil {
+				return err
+			}
+			stats.failedPermanent++
+			continue
+		}
 		article, err := job.repository.Article(ctx, work.ArticleID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -184,14 +234,14 @@ func (job *Job) processBatch(
 					"article_id", work.ArticleID,
 					"reason", "article_missing",
 				)
-				if err := job.repository.FailPermanently(ctx, work.ID, "article not found"); err != nil {
+				if err := job.repository.FailPermanently(ctx, work, "article not found"); err != nil {
 					return err
 				}
 				continue
 			}
 			stats.failedBackoff++
 			loadErr := err
-			if err := job.repository.Fail(ctx, work.ID, maxAttempts, truncate(loadErr.Error(), maxCauseLength)); err != nil {
+			if err := job.repository.Fail(ctx, work, maxAttempts, truncate(loadErr.Error(), maxCauseLength)); err != nil {
 				return err
 			}
 			return loadErr
@@ -214,6 +264,9 @@ func (job *Job) processBatch(
 		Articles:    inputs,
 		EntityCodes: codes,
 	})
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
 	if err != nil {
 		return job.failBatch(ctx, articles, stats, err)
 	}
@@ -228,22 +281,16 @@ func (job *Job) processBatch(
 		result, err := json.Marshal(clean)
 		if err != nil {
 			stats.failedBackoff++
-			if err := job.repository.Fail(ctx, item.work.ID, maxAttempts, truncate(err.Error(), maxCauseLength)); err != nil && processErr == nil {
+			if err := job.repository.Fail(ctx, item.work, maxAttempts, truncate(err.Error(), maxCauseLength)); err != nil && processErr == nil {
 				processErr = err
 			}
 			continue
 		}
-		stored, err := job.repository.StoreEnrichment(ctx, item.article.ID, job.model, result)
+		stored, err := job.repository.CommitEnrichment(ctx, item.work, job.model, result)
 		if err != nil {
-			stats.failedBackoff++
-			if err := job.repository.Fail(ctx, item.work.ID, maxAttempts, truncate(err.Error(), maxCauseLength)); err != nil && processErr == nil {
-				processErr = err
-			}
-			continue
-		}
-		if err := job.repository.Complete(ctx, item.work.ID); err != nil {
-			if processErr == nil {
-				processErr = err
+			processErr = errors.Join(processErr, err)
+			if !errors.Is(err, joblease.ErrLost) && ctx.Err() == nil {
+				processErr = errors.Join(processErr, job.repository.Fail(ctx, item.work, maxAttempts, truncate(err.Error(), maxCauseLength)))
 			}
 			continue
 		}
@@ -287,7 +334,7 @@ func (job *Job) failBatch(
 		if deferred, ok := ai.ProviderDeferral(cause); ok {
 			stats.deferred++
 			job.logger.InfoContext(ctx, "AI enrichment waiting for provider", "event", "ai.enrichment.deferred", "outbox_id", item.work.ID.String(), "article_id", item.article.ID.String(), "reason", deferred.Reason, "retry_after_seconds", deferred.Delay.Seconds())
-			if err := job.repository.Defer(ctx, item.work.ID, deferred.Delay, truncate(cause.Error(), maxCauseLength)); err != nil {
+			if err := job.repository.Defer(ctx, item.work, deferred.Delay, truncate(cause.Error(), maxCauseLength)); err != nil {
 				return err
 			}
 			continue
@@ -305,7 +352,7 @@ func (job *Job) failBatch(
 			"attempts", item.work.Attempts,
 			"error", truncate(cause.Error(), maxCauseLength),
 		)
-		if err := job.repository.Fail(ctx, item.work.ID, maxAttempts, truncate(cause.Error(), maxCauseLength)); err != nil {
+		if err := job.repository.Fail(ctx, item.work, maxAttempts, truncate(cause.Error(), maxCauseLength)); err != nil {
 			return err
 		}
 	}

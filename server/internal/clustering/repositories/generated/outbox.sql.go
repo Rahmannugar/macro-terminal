@@ -20,28 +20,46 @@ WITH due AS (
       AND status = 'pending'
       AND available_at <= now()
     ORDER BY available_at, id
-    LIMIT $1
+    LIMIT $4
     FOR UPDATE SKIP LOCKED
 )
 UPDATE outbox
 SET status     = 'processing',
     attempts   = outbox.attempts + 1,
+    attempt_id = $1::uuid,
+    lease_until = clock_timestamp() + make_interval(secs => $2::double precision),
+    execution_deadline = clock_timestamp() + make_interval(secs => $3::double precision),
     updated_at = now()
 FROM due
 WHERE outbox.id = due.id
 RETURNING outbox.id,
           (outbox.payload->>'article_id')::uuid AS article_id,
-          outbox.attempts
+          outbox.attempts, outbox.deferrals,
+          EXTRACT(EPOCH FROM (now() - outbox.available_at))::float8 AS wait_seconds
 `
 
-type ClaimClusterBatchRow struct {
-	ID        uuid.UUID
-	ArticleID uuid.UUID
-	Attempts  int32
+type ClaimClusterBatchParams struct {
+	ClaimID        uuid.UUID
+	LeaseSeconds   float64
+	TimeoutSeconds float64
+	BatchLimit     int32
 }
 
-func (q *Queries) ClaimClusterBatch(ctx context.Context, limit int32) ([]ClaimClusterBatchRow, error) {
-	rows, err := q.db.Query(ctx, claimClusterBatch, limit)
+type ClaimClusterBatchRow struct {
+	ID          uuid.UUID
+	ArticleID   uuid.UUID
+	Attempts    int32
+	Deferrals   int32
+	WaitSeconds float64
+}
+
+func (q *Queries) ClaimClusterBatch(ctx context.Context, arg ClaimClusterBatchParams) ([]ClaimClusterBatchRow, error) {
+	rows, err := q.db.Query(ctx, claimClusterBatch,
+		arg.ClaimID,
+		arg.LeaseSeconds,
+		arg.TimeoutSeconds,
+		arg.BatchLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -49,7 +67,13 @@ func (q *Queries) ClaimClusterBatch(ctx context.Context, limit int32) ([]ClaimCl
 	var items []ClaimClusterBatchRow
 	for rows.Next() {
 		var i ClaimClusterBatchRow
-		if err := rows.Scan(&i.ID, &i.ArticleID, &i.Attempts); err != nil {
+		if err := rows.Scan(
+			&i.ID,
+			&i.ArticleID,
+			&i.Attempts,
+			&i.Deferrals,
+			&i.WaitSeconds,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -60,38 +84,61 @@ func (q *Queries) ClaimClusterBatch(ctx context.Context, limit int32) ([]ClaimCl
 	return items, nil
 }
 
-const completeOutboxJob = `-- name: CompleteOutboxJob :exec
+const completeOutboxJob = `-- name: CompleteOutboxJob :one
 UPDATE outbox
 SET status     = 'done',
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
 WHERE id = $1
-  AND status = 'processing'
+  AND type = 'article_cluster' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $2::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
-func (q *Queries) CompleteOutboxJob(ctx context.Context, id uuid.UUID) error {
-	_, err := q.db.Exec(ctx, completeOutboxJob, id)
-	return err
+type CompleteOutboxJobParams struct {
+	ID      uuid.UUID
+	ClaimID uuid.UUID
 }
 
-const deferClusteringJob = `-- name: DeferClusteringJob :exec
+func (q *Queries) CompleteOutboxJob(ctx context.Context, arg CompleteOutboxJobParams) (string, error) {
+	row := q.db.QueryRow(ctx, completeOutboxJob, arg.ID, arg.ClaimID)
+	var status string
+	err := row.Scan(&status)
+	return status, err
+}
+
+const deferClusteringJob = `-- name: DeferClusteringJob :one
 UPDATE outbox
 SET status = 'pending',
+    deferred = true, deferrals = deferrals + 1,
     attempts = GREATEST(0, attempts - 1),
     available_at = now() + make_interval(secs => $1::double precision),
     last_error = $2,
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
-WHERE id = $3 AND status = 'processing'
+WHERE id = $3
+  AND type = 'article_cluster' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $4::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
 type DeferClusteringJobParams struct {
 	DelaySeconds float64
 	Cause        *string
 	ID           uuid.UUID
+	ClaimID      uuid.UUID
 }
 
-func (q *Queries) DeferClusteringJob(ctx context.Context, arg DeferClusteringJobParams) error {
-	_, err := q.db.Exec(ctx, deferClusteringJob, arg.DelaySeconds, arg.Cause, arg.ID)
-	return err
+func (q *Queries) DeferClusteringJob(ctx context.Context, arg DeferClusteringJobParams) (string, error) {
+	row := q.db.QueryRow(ctx, deferClusteringJob,
+		arg.DelaySeconds,
+		arg.Cause,
+		arg.ID,
+		arg.ClaimID,
+	)
+	var status string
+	err := row.Scan(&status)
+	return status, err
 }
 
 const enqueueMissingClusterJobs = `-- name: EnqueueMissingClusterJobs :execrows
@@ -125,50 +172,67 @@ func (q *Queries) EnqueueMissingClusterJobs(ctx context.Context, limit int32) (i
 	return result.RowsAffected(), nil
 }
 
-const failOutboxJob = `-- name: FailOutboxJob :exec
+const failOutboxJob = `-- name: FailOutboxJob :one
 UPDATE outbox
-SET status = CASE
-                 WHEN attempts >= $2 THEN 'failed'
+SET deferred = false, status = CASE
+                 WHEN attempts >= $1 THEN 'failed'
                  ELSE 'pending'
-        END,
+    END,
     available_at = CASE
-                       WHEN attempts >= $2 THEN available_at
+                       WHEN attempts >= $1 THEN available_at
                        ELSE now() + make_interval(secs => LEAST(30 * power(2, attempts - 1), 3600))
         END,
-    last_error   = $3,
+    last_error   = $2,
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at   = now()
-WHERE id = $1
-  AND status = 'processing'
+WHERE id = $3
+  AND type = 'article_cluster' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $4::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
 type FailOutboxJobParams struct {
-	ID        uuid.UUID
-	Attempts  int32
-	LastError *string
+	MaxAttempts int32
+	LastError   *string
+	ID          uuid.UUID
+	ClaimID     uuid.UUID
 }
 
-func (q *Queries) FailOutboxJob(ctx context.Context, arg FailOutboxJobParams) error {
-	_, err := q.db.Exec(ctx, failOutboxJob, arg.ID, arg.Attempts, arg.LastError)
-	return err
+func (q *Queries) FailOutboxJob(ctx context.Context, arg FailOutboxJobParams) (string, error) {
+	row := q.db.QueryRow(ctx, failOutboxJob,
+		arg.MaxAttempts,
+		arg.LastError,
+		arg.ID,
+		arg.ClaimID,
+	)
+	var status string
+	err := row.Scan(&status)
+	return status, err
 }
 
-const failOutboxJobPermanently = `-- name: FailOutboxJobPermanently :exec
+const failOutboxJobPermanently = `-- name: FailOutboxJobPermanently :one
 UPDATE outbox
 SET status     = 'failed',
-    last_error = $2,
+    last_error = $1,
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
-WHERE id = $1
-  AND status = 'processing'
+WHERE id = $2
+  AND type = 'article_cluster' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $3::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
 type FailOutboxJobPermanentlyParams struct {
-	ID        uuid.UUID
 	LastError *string
+	ID        uuid.UUID
+	ClaimID   uuid.UUID
 }
 
-func (q *Queries) FailOutboxJobPermanently(ctx context.Context, arg FailOutboxJobPermanentlyParams) error {
-	_, err := q.db.Exec(ctx, failOutboxJobPermanently, arg.ID, arg.LastError)
-	return err
+func (q *Queries) FailOutboxJobPermanently(ctx context.Context, arg FailOutboxJobPermanentlyParams) (string, error) {
+	row := q.db.QueryRow(ctx, failOutboxJobPermanently, arg.LastError, arg.ID, arg.ClaimID)
+	var status string
+	err := row.Scan(&status)
+	return status, err
 }
 
 const getArticleForClustering = `-- name: GetArticleForClustering :one
@@ -196,18 +260,64 @@ func (q *Queries) GetArticleForClustering(ctx context.Context, id uuid.UUID) (Ge
 	return i, err
 }
 
-const reclaimStaleClusterJobs = `-- name: ReclaimStaleClusterJobs :execrows
+const heartbeatClusterClaim = `-- name: HeartbeatClusterClaim :execrows
 UPDATE outbox
-SET status     = 'pending',
-    available_at = now(),
-    updated_at  = now()
+SET lease_until = clock_timestamp() + make_interval(secs => $1::double precision)
 WHERE type = 'article_cluster'
   AND status = 'processing'
-  AND updated_at < now() - interval '10 minutes'
+  AND id = $2 AND attempt_id = $3::uuid
+  AND outbox_claim_current(attempt_id, $3::uuid, lease_until, execution_deadline)
 `
 
-func (q *Queries) ReclaimStaleClusterJobs(ctx context.Context) (int64, error) {
-	result, err := q.db.Exec(ctx, reclaimStaleClusterJobs)
+type HeartbeatClusterClaimParams struct {
+	LeaseSeconds float64
+	ID           uuid.UUID
+	ClaimID      uuid.UUID
+}
+
+func (q *Queries) HeartbeatClusterClaim(ctx context.Context, arg HeartbeatClusterClaimParams) (int64, error) {
+	result, err := q.db.Exec(ctx, heartbeatClusterClaim, arg.LeaseSeconds, arg.ID, arg.ClaimID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const lockClusterClaim = `-- name: LockClusterClaim :one
+SELECT id
+FROM outbox
+WHERE id = $1
+  AND type = 'article_cluster' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $2::uuid, lease_until, execution_deadline)
+FOR UPDATE
+`
+
+type LockClusterClaimParams struct {
+	ID      uuid.UUID
+	ClaimID uuid.UUID
+}
+
+func (q *Queries) LockClusterClaim(ctx context.Context, arg LockClusterClaimParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, lockClusterClaim, arg.ID, arg.ClaimID)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
+const reclaimStaleClusterJobs = `-- name: ReclaimStaleClusterJobs :execrows
+UPDATE outbox
+SET status = 'pending',
+    available_at = now(),
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
+    updated_at = now()
+WHERE type = 'article_cluster'
+  AND status = 'processing'
+  AND ((attempt_id IS NULL AND updated_at < now() - interval '10 minutes')
+       OR LEAST(lease_until, execution_deadline) + make_interval(secs => $1::double precision) <= clock_timestamp())
+`
+
+func (q *Queries) ReclaimStaleClusterJobs(ctx context.Context, graceSeconds float64) (int64, error) {
+	result, err := q.db.Exec(ctx, reclaimStaleClusterJobs, graceSeconds)
 	if err != nil {
 		return 0, err
 	}

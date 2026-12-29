@@ -8,8 +8,10 @@ import (
 
 type ClaimedJob struct {
 	ID        uuid.UUID
+	AttemptID uuid.UUID
 	ArticleID uuid.UUID
 	Attempts  int32
+	StartedAt time.Time
 }
 
 type Article struct {

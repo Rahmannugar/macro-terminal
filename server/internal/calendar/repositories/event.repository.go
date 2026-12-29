@@ -48,6 +48,29 @@ func (repository *EventRepository) PersistEvents(
 		return stats, fmt.Errorf("begin persist transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	var refresh func(context.Context)
+	stats, err = repository.PersistEventsInTx(ctx, tx, entries, func(refreshCache func(context.Context)) { refresh = refreshCache })
+	if err != nil {
+		return stats, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return stats, fmt.Errorf("commit persist transaction: %w", err)
+	}
+	if refresh != nil {
+		refresh(ctx)
+	}
+	return stats, nil
+}
+
+func (repository *EventRepository) PersistEventsInTx(
+	ctx context.Context, tx pgx.Tx, entries []models.PersistEntry, afterCommit func(func(context.Context)),
+) (models.PersistStats, error) {
+	stats := models.PersistStats{}
+	if len(entries) == 0 {
+		return stats, nil
+	}
+
 	queries := repository.queries.WithTx(tx)
 
 	stored := make([]models.StoredEvent, 0, len(entries))
@@ -97,12 +120,11 @@ func (repository *EventRepository) PersistEvents(
 		stats.LinksAdded += int(links)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return stats, fmt.Errorf("commit persist transaction: %w", err)
-	}
-	for _, record := range stored {
-		_ = repository.store.Set(ctx, cache.CalendarEventKey(record.ID), record)
-	}
+	afterCommit(func(ctx context.Context) {
+		for _, record := range stored {
+			_ = repository.store.Set(ctx, cache.CalendarEventKey(record.ID), record)
+		}
+	})
 	return stats, nil
 }
 

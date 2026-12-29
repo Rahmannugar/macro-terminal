@@ -4,7 +4,65 @@ import (
 	"encoding/base64"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestLoadBackgroundJobTimeouts(t *testing.T) {
+	setRequiredEnvironment(t)
+	t.Setenv("MACRO_TERMINAL_WORKER_ENRICHMENT_TIMEOUT", "90s")
+	t.Setenv("MACRO_TERMINAL_WORKER_HYDRATION_TIMEOUT", "75s")
+	t.Setenv("MACRO_TERMINAL_WORKER_CLUSTERING_TIMEOUT", "80s")
+	t.Setenv("MACRO_TERMINAL_WORKER_NOTIFICATION_FANOUT_TIMEOUT", "70s")
+	t.Setenv("MACRO_TERMINAL_WORKER_INGESTION_TIMEOUT", "95s")
+	t.Setenv("MACRO_TERMINAL_WORKER_BACKFILL_TIMEOUT", "110s")
+	t.Setenv("MACRO_TERMINAL_WORKER_RETENTION_TIMEOUT", "105s")
+	cfg, err := Load()
+	if err != nil || cfg.Worker.EnrichmentTimeout != 90*time.Second {
+		t.Fatalf("enrichment timeout = %v, error = %v", cfg.Worker.EnrichmentTimeout, err)
+	}
+	if cfg.Worker.HydrationTimeout != 75*time.Second {
+		t.Fatalf("hydration timeout = %v", cfg.Worker.HydrationTimeout)
+	}
+	if cfg.Worker.ClusteringTimeout != 80*time.Second {
+		t.Fatalf("clustering timeout = %v", cfg.Worker.ClusteringTimeout)
+	}
+	if cfg.Worker.NotificationFanOutTimeout != 70*time.Second {
+		t.Fatalf("fan-out timeout = %v", cfg.Worker.NotificationFanOutTimeout)
+	}
+	if cfg.Worker.IngestionTimeout != 95*time.Second {
+		t.Fatalf("ingestion timeout = %v", cfg.Worker.IngestionTimeout)
+	}
+	if cfg.Worker.BackfillTimeout != 110*time.Second {
+		t.Fatalf("backfill timeout = %v", cfg.Worker.BackfillTimeout)
+	}
+	if cfg.Worker.RetentionTimeout != 105*time.Second {
+		t.Fatalf("retention timeout = %v", cfg.Worker.RetentionTimeout)
+	}
+	t.Setenv("MACRO_TERMINAL_WORKER_RETENTION_TIMEOUT", "0s")
+	if _, err := Load(); err == nil {
+		t.Fatal("accepted an invalid retention timeout")
+	}
+	t.Setenv("MACRO_TERMINAL_WORKER_RETENTION_TIMEOUT", "105s")
+	t.Setenv("MACRO_TERMINAL_WORKER_BACKFILL_TIMEOUT", "0s")
+	if _, err := Load(); err == nil {
+		t.Fatal("accepted an invalid backfill timeout")
+	}
+	t.Setenv("MACRO_TERMINAL_WORKER_BACKFILL_TIMEOUT", "110s")
+	t.Setenv("MACRO_TERMINAL_WORKER_INGESTION_TIMEOUT", "0s")
+	if _, err := Load(); err == nil {
+		t.Fatal("accepted an invalid ingestion timeout")
+	}
+	t.Setenv("MACRO_TERMINAL_WORKER_INGESTION_TIMEOUT", "95s")
+	t.Setenv("MACRO_TERMINAL_WORKER_ENRICHMENT_TIMEOUT", "0s")
+	if _, err := Load(); err == nil {
+		t.Fatal("accepted an invalid enrichment timeout")
+	}
+	t.Setenv("MACRO_TERMINAL_WORKER_ENRICHMENT_TIMEOUT", "90s")
+	t.Setenv("MACRO_TERMINAL_WORKER_HYDRATION_TIMEOUT", "0s")
+	if _, err := Load(); err == nil {
+		t.Fatal("accepted an invalid hydration timeout")
+	}
+}
 
 func TestLoadAppliesAIDefaultsAndOverrides(t *testing.T) {
 	setRequiredEnvironment(t)
@@ -19,15 +77,12 @@ func TestLoadAppliesAIDefaultsAndOverrides(t *testing.T) {
 	if cfg.AI.ExplanationModel != "gemini-3.5-flash-lite" {
 		t.Errorf("explanation model = %q, want the shipped default", cfg.AI.ExplanationModel)
 	}
-	if cfg.AI.EmbeddingModel != "gemini-embedding-001" {
-		t.Errorf("embedding model = %q, want the shipped default", cfg.AI.EmbeddingModel)
-	}
 
 	t.Setenv("MACRO_TERMINAL_AI_API_KEY", " key ")
 	t.Setenv("MACRO_TERMINAL_AI_BACKUP_API_KEY", " backup-key ")
 	t.Setenv("MACRO_TERMINAL_AI_MODEL", "other-model")
 	t.Setenv("MACRO_TERMINAL_AI_EXPLANATION_MODEL", "other-explain-model")
-	t.Setenv("MACRO_TERMINAL_AI_EMBEDDING_MODEL", "other-embed-model")
+	t.Setenv("MACRO_TERMINAL_AHNLICH_AI_ADDR", "ahnlich-ai:1370")
 	t.Setenv("MACRO_TERMINAL_AHNLICH_DB_ADDR", " ahnlich-db:1369 ")
 
 	cfg, err = Load()
@@ -46,8 +101,8 @@ func TestLoadAppliesAIDefaultsAndOverrides(t *testing.T) {
 	if cfg.AI.ExplanationModel != "other-explain-model" {
 		t.Errorf("explanation model = %q, want the override", cfg.AI.ExplanationModel)
 	}
-	if cfg.AI.EmbeddingModel != "other-embed-model" {
-		t.Errorf("embedding model = %q, want the override", cfg.AI.EmbeddingModel)
+	if cfg.Ahnlich.AIAddr != "ahnlich-ai:1370" {
+		t.Errorf("ahnlich AI address = %q, want the override", cfg.Ahnlich.AIAddr)
 	}
 	if cfg.Ahnlich.DBAddr != "ahnlich-db:1369" {
 		t.Errorf("ahnlich db addr = %q, want the trimmed override", cfg.Ahnlich.DBAddr)

@@ -61,10 +61,42 @@ FROM source_configurations sc
 JOIN sources s ON s.id = sc.source_id
 ORDER BY s.name, sc.type;
 
--- name: MarkSourceConfigurationsRun :exec
+-- name: ClaimSourceRun :one
+WITH candidate AS (
+    SELECT source_configurations.id, source_configurations.run_attempt_id
+    FROM source_configurations
+    WHERE source_configurations.id = sqlc.arg(configuration_id)
+      AND (
+        (run_attempt_id IS NULL AND (last_run_at IS NULL OR last_run_at <= sqlc.arg(due_before)::timestamptz))
+        OR (source_configurations.run_attempt_id IS NOT NULL
+            AND LEAST(run_lease_until, run_deadline) + sqlc.arg(grace_period)::interval <= clock_timestamp())
+      )
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE source_configurations sc
+SET run_started_at = COALESCE(sc.run_started_at, sqlc.arg(started_at)::timestamptz),
+    run_attempt_id = sqlc.arg(attempt_id)::uuid,
+    run_lease_until = clock_timestamp() + sqlc.arg(lease_duration)::interval,
+    run_deadline = clock_timestamp() + sqlc.arg(execution_timeout)::interval
+FROM candidate
+WHERE sc.id = candidate.id
+RETURNING (candidate.run_attempt_id IS NOT NULL)::boolean AS reclaimed;
+
+-- name: RenewSourceRun :execrows
 UPDATE source_configurations
-SET last_run_at = sqlc.arg(run_at)
-WHERE id = ANY(sqlc.slice(ids));
+SET run_lease_until = clock_timestamp() + sqlc.arg(lease_duration)::interval
+WHERE id = sqlc.arg(configuration_id)
+  AND outbox_claim_current(run_attempt_id, sqlc.arg(attempt_id)::uuid, run_lease_until, run_deadline);
+
+-- name: FinishSourceRun :execrows
+UPDATE source_configurations
+SET last_run_at = run_started_at,
+    run_started_at = NULL,
+    run_attempt_id = NULL,
+    run_lease_until = NULL,
+    run_deadline = NULL
+WHERE id = sqlc.arg(configuration_id)
+  AND outbox_claim_current(run_attempt_id, sqlc.arg(attempt_id)::uuid, run_lease_until, run_deadline);
 
 -- name: SourceConfigurationsByType :many
 SELECT *

@@ -4,16 +4,19 @@ package emaildelivery
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Rahmannugar/authlier/emailverification"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/database/testdb"
 	emaildeliveryrepositories "github.com/Rahmannugar/macro-terminal/server/internal/infra/emaildelivery/repositories"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
 	"github.com/google/uuid"
 )
 
@@ -59,13 +62,27 @@ func TestQueuedDeliveryIsEncryptedAndDelivered(t *testing.T) {
 		t.Errorf("outbox row = %s/%s, want the delivery id and pending status", outboxDeliveryID, outboxStatus)
 	}
 
+	var mu sync.Mutex
+	var firstBody []byte
+	var requests int
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		requests++
 		body, _ := io.ReadAll(request.Body)
 		if !bytes.Contains(body, []byte("reader@example.com")) {
 			t.Errorf("recipient missing from payload: %s", body)
 		}
 		if request.Header.Get("Idempotency-Key") != "email-delivery/"+deliveryID.String() {
 			t.Errorf("idempotency key = %q", request.Header.Get("Idempotency-Key"))
+		}
+		if requests == 1 {
+			firstBody = body
+			if _, err := pool.Exec(t.Context(), `UPDATE outbox SET lease_until=clock_timestamp()-interval '1 minute' WHERE type='email_delivery'`); err != nil {
+				t.Error(err)
+			}
+		} else if !bytes.Equal(firstBody, body) {
+			t.Error("retry changed the email request")
 		}
 		response.WriteHeader(http.StatusCreated)
 		_, _ = response.Write([]byte(`{"id":"email-provider-7"}`))
@@ -78,9 +95,20 @@ func TestQueuedDeliveryIsEncryptedAndDelivered(t *testing.T) {
 	sender.endpoint = server.URL + "/emails"
 
 	job := NewJob(repository, queue, sender, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := job.cycle(t.Context()); !errors.Is(err, joblease.ErrLost) {
+		t.Fatalf("cycle with expired claim: %v", err)
+	}
+	if delivery, err := repository.Delivery(t.Context(), deliveryID); err != nil || delivery.Status != "pending" {
+		t.Fatalf("status after expired claim = %q, error = %v", delivery.Status, err)
+	}
 	if err := job.cycle(t.Context()); err != nil {
 		t.Fatalf("cycle: %v", err)
 	}
+	mu.Lock()
+	if requests != 2 {
+		t.Errorf("provider received %d requests, want two attempts with the same key and body", requests)
+	}
+	mu.Unlock()
 
 	var status, providerID string
 	var storedPayload []byte
@@ -108,7 +136,7 @@ func TestQueuedDeliveryIsEncryptedAndDelivered(t *testing.T) {
 		t.Errorf("outbox status = %q, want done", outboxStatus)
 	}
 
-	again, err := repository.ClaimBatch(t.Context(), 8)
+	again, err := repository.ClaimBatch(t.Context(), 8, time.Minute)
 	if err != nil {
 		t.Fatalf("second claim: %v", err)
 	}

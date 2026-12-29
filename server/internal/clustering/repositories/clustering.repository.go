@@ -9,6 +9,8 @@ import (
 	"github.com/Rahmannugar/macro-terminal/server/internal/clustering/models"
 	clusteringdb "github.com/Rahmannugar/macro-terminal/server/internal/clustering/repositories/generated"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/cache"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/telemetry"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -16,6 +18,8 @@ import (
 )
 
 type Repository struct {
+	created *models.StoryCluster
+	inTx    bool
 	pool    *pgxpool.Pool
 	queries *clusteringdb.Queries
 	store   *cache.JSONStore
@@ -30,26 +34,35 @@ func (repository *Repository) EnqueueMissingClusterJobs(ctx context.Context, lim
 	if err != nil {
 		return 0, fmt.Errorf("enqueue missing cluster jobs: %w", err)
 	}
+	telemetry.Transition(ctx, "clustering", "enqueued", queued)
 	return queued, nil
 }
 
 func (repository *Repository) ReclaimStaleClusterJobs(ctx context.Context) (int64, error) {
-	reclaimed, err := repository.queries.ReclaimStaleClusterJobs(ctx)
+	reclaimed, err := repository.queries.ReclaimStaleClusterJobs(ctx, joblease.RecoveryGrace.Seconds())
 	if err != nil {
 		return 0, fmt.Errorf("reclaim stale cluster jobs: %w", err)
+	}
+	if reclaimed > 0 {
+		telemetry.Transition(ctx, "clustering", "reclaimed", reclaimed)
 	}
 	return reclaimed, nil
 }
 
-func (repository *Repository) ClaimBatch(ctx context.Context, limit int32) ([]models.ClaimedJob, error) {
-	rows, err := repository.queries.ClaimClusterBatch(ctx, limit)
+func (repository *Repository) ClaimBatch(ctx context.Context, limit int32, timeout time.Duration) ([]models.ClaimedJob, error) {
+	attemptID := uuid.New()
+	rows, err := repository.queries.ClaimClusterBatch(ctx, clusteringdb.ClaimClusterBatchParams{
+		ClaimID: attemptID, BatchLimit: limit, LeaseSeconds: joblease.LeaseDuration.Seconds(), TimeoutSeconds: timeout.Seconds(),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("claim cluster batch: %w", err)
 	}
 	claimed := make([]models.ClaimedJob, 0, len(rows))
 	for _, row := range rows {
+		telemetry.Claimed(ctx, "clustering", row.WaitSeconds)
 		claimed = append(claimed, models.ClaimedJob{
 			ID:        row.ID,
+			AttemptID: attemptID,
 			ArticleID: row.ArticleID,
 			Attempts:  row.Attempts,
 		})
@@ -57,34 +70,71 @@ func (repository *Repository) ClaimBatch(ctx context.Context, limit int32) ([]mo
 	return claimed, nil
 }
 
-func (repository *Repository) Complete(ctx context.Context, id uuid.UUID) error {
-	if err := repository.queries.CompleteOutboxJob(ctx, id); err != nil {
-		return fmt.Errorf("complete cluster job: %w", err)
+func (repository *Repository) Heartbeat(ctx context.Context, work models.ClaimedJob) error {
+	rows, err := repository.queries.HeartbeatClusterClaim(ctx, clusteringdb.HeartbeatClusterClaimParams{
+		ID: work.ID, ClaimID: work.AttemptID, LeaseSeconds: joblease.LeaseDuration.Seconds(),
+	})
+	if err != nil {
+		return fmt.Errorf("heartbeat clustering claim: %w", err)
+	}
+	if rows == 0 {
+		return joblease.ErrLost
 	}
 	return nil
 }
 
-func (repository *Repository) Fail(ctx context.Context, id uuid.UUID, maxAttempts int32, cause string) error {
-	err := repository.queries.FailOutboxJob(ctx, clusteringdb.FailOutboxJobParams{
-		ID:        id,
-		Attempts:  maxAttempts,
-		LastError: &cause,
-	})
+func (repository *Repository) Complete(ctx context.Context, work models.ClaimedJob) error {
+	status, err := complete(ctx, repository.queries, work)
 	if err != nil {
-		return fmt.Errorf("fail cluster job: %w", err)
+		return err
 	}
+	telemetry.JobResult(ctx, "clustering", status, work.ID)
 	return nil
 }
 
-func (repository *Repository) FailPermanently(ctx context.Context, id uuid.UUID, cause string) error {
-	err := repository.queries.FailOutboxJobPermanently(ctx, clusteringdb.FailOutboxJobPermanentlyParams{
-		ID:        id,
-		LastError: &cause,
+func complete(ctx context.Context, queries *clusteringdb.Queries, work models.ClaimedJob) (string, error) {
+	status, err := queries.CompleteOutboxJob(ctx, clusteringdb.CompleteOutboxJobParams{ID: work.ID, ClaimID: work.AttemptID})
+	if err != nil {
+		return "", fmt.Errorf("complete cluster job: %w", claimError(err))
+	}
+	return status, nil
+}
+
+func claimError(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return joblease.ErrLost
+	}
+	return err
+}
+
+func (repository *Repository) Fail(ctx context.Context, work models.ClaimedJob, maxAttempts int32, cause string) error {
+	status, err := repository.queries.FailOutboxJob(ctx, clusteringdb.FailOutboxJobParams{
+		ID: work.ID, ClaimID: work.AttemptID, MaxAttempts: maxAttempts, LastError: &cause,
 	})
 	if err != nil {
-		return fmt.Errorf("fail cluster job permanently: %w", err)
+		return fmt.Errorf("fail cluster job: %w", claimError(err))
 	}
+	telemetry.JobResult(ctx, "clustering", status, work.ID)
 	return nil
+}
+
+func (repository *Repository) FailPermanently(ctx context.Context, work models.ClaimedJob, cause string) error {
+	status, err := repository.queries.FailOutboxJobPermanently(ctx, clusteringdb.FailOutboxJobPermanentlyParams{
+		ID: work.ID, ClaimID: work.AttemptID, LastError: &cause,
+	})
+	if err != nil {
+		return fmt.Errorf("fail cluster job permanently: %w", claimError(err))
+	}
+	telemetry.JobResult(ctx, "clustering", status, work.ID)
+	return nil
+}
+
+func (repository *Repository) Defer(ctx context.Context, work models.ClaimedJob, delay time.Duration, cause string) error {
+	_, err := repository.queries.DeferClusteringJob(ctx, clusteringdb.DeferClusteringJobParams{ID: work.ID, ClaimID: work.AttemptID, DelaySeconds: delay.Seconds(), Cause: &cause})
+	if err == nil {
+		telemetry.Transition(ctx, "clustering", "deferred", 1)
+	}
+	return claimError(err)
 }
 
 func (repository *Repository) Article(ctx context.Context, id uuid.UUID) (models.Article, error) {
@@ -133,7 +183,12 @@ func (repository *Repository) CreateStoryCluster(ctx context.Context, id uuid.UU
 	}); err != nil {
 		return fmt.Errorf("create story cluster: %w", err)
 	}
-	_ = repository.store.Set(ctx, cache.StoryClusterKey(id), models.StoryCluster{ID: id, Title: title})
+	value := models.StoryCluster{ID: id, Title: title}
+	if repository.inTx {
+		repository.created = &value
+	} else if repository.store != nil {
+		_ = repository.store.Set(ctx, cache.StoryClusterKey(id), value)
+	}
 	return nil
 }
 
@@ -194,6 +249,32 @@ func timeValue(value pgtype.Timestamptz) *time.Time {
 	return &value.Time
 }
 
-func (repository *Repository) Defer(ctx context.Context, id uuid.UUID, delay time.Duration, cause string) error {
-	return repository.queries.DeferClusteringJob(ctx, clusteringdb.DeferClusteringJobParams{ID: id, DelaySeconds: delay.Seconds(), Cause: &cause})
+func (repository *Repository) CommitMemberships(ctx context.Context, work models.ClaimedJob, ids []uuid.UUID, fn func(models.Memberships) error) error {
+	var scoped Repository
+	var status string
+	err := pgx.BeginFunc(ctx, repository.pool, func(tx pgx.Tx) error {
+		queries := repository.queries.WithTx(tx)
+		// Use the same lock order as retention and serialize overlapping article sets.
+		if _, err := queries.LockClusterClaim(ctx, clusteringdb.LockClusterClaimParams{ID: work.ID, ClaimID: work.AttemptID}); err != nil {
+			return claimError(err)
+		}
+		if _, err := tx.Exec(ctx, "SELECT id FROM articles WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE", ids); err != nil {
+			return err
+		}
+		scoped = Repository{queries: queries, inTx: true}
+		if err := fn(&scoped); err != nil {
+			return err
+		}
+		var err error
+		status, err = complete(ctx, queries, work)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	telemetry.JobResult(ctx, "clustering", status, work.ID)
+	if scoped.created != nil && repository.store != nil {
+		_ = repository.store.Set(ctx, cache.StoryClusterKey(scoped.created.ID), *scoped.created)
+	}
+	return nil
 }

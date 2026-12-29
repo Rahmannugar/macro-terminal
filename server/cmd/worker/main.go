@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/Rahmannugar/macro-terminal/server/internal/ai"
+	articlemodels "github.com/Rahmannugar/macro-terminal/server/internal/articles/models"
 	articlerepositories "github.com/Rahmannugar/macro-terminal/server/internal/articles/repositories"
+	calendarmodels "github.com/Rahmannugar/macro-terminal/server/internal/calendar/models"
 	calendarepositories "github.com/Rahmannugar/macro-terminal/server/internal/calendar/repositories"
 	"github.com/Rahmannugar/macro-terminal/server/internal/clustering"
 	clusteringrepositories "github.com/Rahmannugar/macro-terminal/server/internal/clustering/repositories"
@@ -29,10 +31,10 @@ import (
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/database"
 	emaildelivery "github.com/Rahmannugar/macro-terminal/server/internal/infra/emaildelivery"
 	emaildeliveryrepositories "github.com/Rahmannugar/macro-terminal/server/internal/infra/emaildelivery/repositories"
-	"github.com/Rahmannugar/macro-terminal/server/internal/infra/ratelimit"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/telemetry"
 	"github.com/Rahmannugar/macro-terminal/server/internal/ingestion"
 	"github.com/Rahmannugar/macro-terminal/server/internal/mapping"
+	marketmodels "github.com/Rahmannugar/macro-terminal/server/internal/market/models"
 	marketrepositories "github.com/Rahmannugar/macro-terminal/server/internal/market/repositories"
 	"github.com/Rahmannugar/macro-terminal/server/internal/notification"
 	notificationrepositories "github.com/Rahmannugar/macro-terminal/server/internal/notification/repositories"
@@ -41,6 +43,7 @@ import (
 	retentionrepositories "github.com/Rahmannugar/macro-terminal/server/internal/retention/repositories"
 	sourcesrepositories "github.com/Rahmannugar/macro-terminal/server/internal/sources/repositories"
 	"github.com/Rahmannugar/macro-terminal/server/internal/vector"
+	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -50,7 +53,7 @@ const (
 	providerFetchTimeout = 30 * time.Second
 	// databasePoolDefault stays modest because ingestion slots wait on
 	// providers, not PostgreSQL.
-	databasePoolDefault int32 = 10
+	databasePoolDefault int32 = 22
 	// scheduleChangeChannel must match the channel the database trigger
 	// notifies on configuration changes.
 	scheduleChangeChannel = "macro_terminal_source_configurations"
@@ -122,13 +125,26 @@ func run() (runError error) {
 		dependencyCircuits,
 		logger,
 	)
+	articleRepository := articlerepositories.NewArticleRepository(databasePool, resourceStore)
+	calendarRepository := calendarepositories.NewEventRepository(databasePool, resourceStore)
 	ingestionRunner := ingestion.NewRunner(
 		sourceRepository,
 		sourceFetcher,
 		mapping.NewLoader(entityRepository),
-		articlerepositories.NewArticleRepository(databasePool, resourceStore),
-		calendarepositories.NewEventRepository(databasePool, resourceStore),
-		candleRepository,
+		func(tx pgx.Tx, afterCommit func(func(context.Context))) ingestion.RunWriters {
+			return ingestion.RunWriters{
+				Articles: func(ctx context.Context, entries []articlemodels.PersistEntry) (articlemodels.PersistStats, error) {
+					return articleRepository.PersistArticlesInTx(ctx, tx, entries, afterCommit)
+				},
+				Events: func(ctx context.Context, entries []calendarmodels.PersistEntry) (calendarmodels.PersistStats, error) {
+					return calendarRepository.PersistEventsInTx(ctx, tx, entries, afterCommit)
+				},
+				Candles: func(ctx context.Context, candles []marketmodels.PersistCandle) (int64, error) {
+					return candleRepository.UpsertCandlesInTx(ctx, tx, candles)
+				},
+			}
+		},
+		cfg.Worker.IngestionTimeout,
 		entityRepository,
 		logger,
 		ingestion.DefaultCadences(),
@@ -150,14 +166,12 @@ func run() (runError error) {
 		logger,
 	)
 
-	vectorEnabled := cfg.AI.APIKey != "" && cfg.Ahnlich.DBAddr != ""
+	vectorEnabled := cfg.Ahnlich.AIAddr != "" && cfg.Ahnlich.DBAddr != ""
 	var articleVectors vector.Client
 	if vectorEnabled {
 		articleVectors, err = vector.NewClient(
 			cfg.Ahnlich.DBAddr,
-			ai.NewEmbedder(ai.WithBackupKey(ai.WithProviderCircuit(ai.WithEmbeddingBudget(telemetry.NewHTTPClient(providerFetchTimeout),
-				ratelimit.NewEmbeddingBudget(redisClient, cfg.AI.EmbeddingModel, ai.EmbeddingTokenBudget)), dependencyCircuits),
-				cfg.AI.APIKey, cfg.AI.BackupAPIKey), cfg.AI.APIKey, cfg.AI.EmbeddingModel),
+			cfg.Ahnlich.AIAddr,
 			dependencyCircuits,
 		)
 		if err != nil {
@@ -187,6 +201,8 @@ func run() (runError error) {
 		notificationCipher,
 		cfg.Auth.ClientBaseURL,
 	)
+	notificationJob.FanOutTimeout = cfg.Worker.NotificationFanOutTimeout
+	notificationJob.WebhookTimeout = cfg.Worker.WebhookDeliveryTimeout
 	hydrationJob := hydration.NewJob(
 		hydrationrepositories.NewRepository(databasePool, resourceStore),
 		sourceFetcher,
@@ -210,6 +226,7 @@ func run() (runError error) {
 		emailSender,
 		logger,
 	)
+	emailJob.Timeout = cfg.Worker.EmailDeliveryTimeout
 	backfillJob := ingestion.NewBackfillJob(
 		sourceRepository,
 		entityRepository,
@@ -217,6 +234,7 @@ func run() (runError error) {
 		sourceFetcher,
 		cfg.Backfill.DailyDays,
 		cfg.Backfill.MinuteDays,
+		cfg.Worker.BackfillTimeout,
 		logger,
 	)
 	// Retention only touches the vector index when it is configured; the
@@ -229,10 +247,18 @@ func run() (runError error) {
 		retentionrepositories.NewRepository(databasePool),
 		retentionVectors,
 		cfg.Retention.ArticleDays,
+		cfg.Worker.RetentionTimeout,
 		logger,
 	)
 
+	hydrationJob.Limits = cfg.Worker
+	clusteringJob.Limits = cfg.Worker
+	enrichmentJob.Limits = cfg.Worker
+	indexingJob.Limits = cfg.Worker
 	tasks := []workerTask{
+		{name: "circuit-monitor", run: dependencyCircuits.Monitor},
+		{name: "database-monitor", run: func(ctx context.Context) error { return database.Monitor(ctx, databasePool) }},
+		{name: "queue-monitor", run: func(ctx context.Context) error { return monitorQueues(ctx, databasePool, logger) }},
 		{name: "ingestion-runner", run: ingestionRunner.Run},
 		{name: "schedule-listener", run: func(ctx context.Context) error {
 			return database.Listen(ctx, logger, cfg.Database.ConnectionString(), scheduleChangeChannel, ingestionRunner.Wake)

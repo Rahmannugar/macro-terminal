@@ -26,6 +26,10 @@ type SourceConfiguration struct {
 	Config    json.RawMessage
 	CreatedAt pgtype.Timestamptz
 	UpdatedAt pgtype.Timestamptz
-	// When the scheduler last dispatched this configuration; survives restarts so a boot pass fetches only overdue work.
-	LastRunAt pgtype.Timestamptz
+	// Dispatch time of the last resolved run, used to determine when the next run is due.
+	LastRunAt     pgtype.Timestamptz
+	RunStartedAt  pgtype.Timestamptz
+	RunAttemptID  pgtype.UUID
+	RunLeaseUntil pgtype.Timestamptz
+	RunDeadline   pgtype.Timestamptz
 }

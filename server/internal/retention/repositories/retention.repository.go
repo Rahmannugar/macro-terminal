@@ -44,7 +44,19 @@ func (repository *Repository) DeleteArticles(ctx context.Context, ids []uuid.UUI
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	queries := repository.queries.WithTx(tx)
+	if err := deleteArticles(ctx, repository.queries.WithTx(tx), ids); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit article deletion: %w", err)
+	}
+	return nil
+}
+
+func deleteArticles(ctx context.Context, queries *retentiondb.Queries, ids []uuid.UUID) error {
+	if len(ids) == 0 {
+		return nil
+	}
 	if err := queries.DeleteWebhookDeliveriesForArticleNotifications(ctx, ids); err != nil {
 		return fmt.Errorf("delete webhook deliveries for expired articles: %w", err)
 	}
@@ -71,9 +83,6 @@ func (repository *Repository) DeleteArticles(ctx context.Context, ids []uuid.UUI
 	}
 	if err := queries.DeleteEmptyStoryClusters(ctx); err != nil {
 		return fmt.Errorf("delete empty story clusters: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit article deletion: %w", err)
 	}
 	return nil
 }

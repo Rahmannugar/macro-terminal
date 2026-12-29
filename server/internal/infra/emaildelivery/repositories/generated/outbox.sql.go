@@ -20,28 +20,45 @@ WITH due AS (
       AND status = 'pending'
       AND available_at <= now()
     ORDER BY available_at, id
-    LIMIT $1
+    LIMIT $4
     FOR UPDATE SKIP LOCKED
 )
 UPDATE outbox
 SET status     = 'processing',
     attempts   = outbox.attempts + 1,
+    attempt_id = $1::uuid,
+    lease_until = clock_timestamp() + make_interval(secs => $2::double precision),
+    execution_deadline = clock_timestamp() + make_interval(secs => $3::double precision),
     updated_at = now()
 FROM due
 WHERE outbox.id = due.id
 RETURNING outbox.id,
           (outbox.payload->>'delivery_id')::uuid AS delivery_id,
-          outbox.attempts
+          outbox.attempts,
+          EXTRACT(EPOCH FROM (now() - outbox.available_at))::float8 AS wait_seconds
 `
 
-type ClaimEmailBatchRow struct {
-	ID         uuid.UUID
-	DeliveryID uuid.UUID
-	Attempts   int32
+type ClaimEmailBatchParams struct {
+	ClaimID        uuid.UUID
+	LeaseSeconds   float64
+	TimeoutSeconds float64
+	BatchLimit     int32
 }
 
-func (q *Queries) ClaimEmailBatch(ctx context.Context, limit int32) ([]ClaimEmailBatchRow, error) {
-	rows, err := q.db.Query(ctx, claimEmailBatch, limit)
+type ClaimEmailBatchRow struct {
+	ID          uuid.UUID
+	DeliveryID  uuid.UUID
+	Attempts    int32
+	WaitSeconds float64
+}
+
+func (q *Queries) ClaimEmailBatch(ctx context.Context, arg ClaimEmailBatchParams) ([]ClaimEmailBatchRow, error) {
+	rows, err := q.db.Query(ctx, claimEmailBatch,
+		arg.ClaimID,
+		arg.LeaseSeconds,
+		arg.TimeoutSeconds,
+		arg.BatchLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -49,7 +66,12 @@ func (q *Queries) ClaimEmailBatch(ctx context.Context, limit int32) ([]ClaimEmai
 	var items []ClaimEmailBatchRow
 	for rows.Next() {
 		var i ClaimEmailBatchRow
-		if err := rows.Scan(&i.ID, &i.DeliveryID, &i.Attempts); err != nil {
+		if err := rows.Scan(
+			&i.ID,
+			&i.DeliveryID,
+			&i.Attempts,
+			&i.WaitSeconds,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -60,69 +82,92 @@ func (q *Queries) ClaimEmailBatch(ctx context.Context, limit int32) ([]ClaimEmai
 	return items, nil
 }
 
-const completeEmailJob = `-- name: CompleteEmailJob :exec
+const completeEmailJob = `-- name: CompleteEmailJob :one
 UPDATE outbox
 SET status     = 'done',
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
 WHERE id = $1
-  AND status = 'processing'
+  AND type = 'email_delivery' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $2::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
-func (q *Queries) CompleteEmailJob(ctx context.Context, id uuid.UUID) error {
-	_, err := q.db.Exec(ctx, completeEmailJob, id)
-	return err
+type CompleteEmailJobParams struct {
+	ID      uuid.UUID
+	ClaimID uuid.UUID
 }
 
-const failEmailJob = `-- name: FailEmailJob :exec
+func (q *Queries) CompleteEmailJob(ctx context.Context, arg CompleteEmailJobParams) (string, error) {
+	row := q.db.QueryRow(ctx, completeEmailJob, arg.ID, arg.ClaimID)
+	var status string
+	err := row.Scan(&status)
+	return status, err
+}
+
+const failEmailJob = `-- name: FailEmailJob :one
 UPDATE outbox
-SET status = CASE
-                 WHEN attempts >= $2 THEN 'failed'
+SET deferred = false, status = CASE
+                 WHEN attempts >= $1 THEN 'failed'
                  ELSE 'pending'
     END,
     available_at = CASE
-                       WHEN attempts >= $2 THEN available_at
-                       ELSE now() + make_interval(secs => GREATEST(LEAST(10 * power(2, attempts - 1), 300), $4::double precision))
+                       WHEN attempts >= $1 THEN available_at
+                       ELSE now() + make_interval(secs => GREATEST(LEAST(10 * power(2, attempts - 1), 300), $2::double precision))
         END,
     last_error   = $3,
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at   = now()
-WHERE id = $1
-  AND status = 'processing'
+WHERE id = $4
+  AND type = 'email_delivery' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $5::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
 type FailEmailJobParams struct {
-	ID             uuid.UUID
-	Attempts       int32
-	LastError      *string
+	MaxAttempts    int32
 	RetryAfterSecs float64
+	LastError      *string
+	ID             uuid.UUID
+	ClaimID        uuid.UUID
 }
 
-func (q *Queries) FailEmailJob(ctx context.Context, arg FailEmailJobParams) error {
-	_, err := q.db.Exec(ctx, failEmailJob,
-		arg.ID,
-		arg.Attempts,
-		arg.LastError,
+func (q *Queries) FailEmailJob(ctx context.Context, arg FailEmailJobParams) (string, error) {
+	row := q.db.QueryRow(ctx, failEmailJob,
+		arg.MaxAttempts,
 		arg.RetryAfterSecs,
+		arg.LastError,
+		arg.ID,
+		arg.ClaimID,
 	)
-	return err
+	var status string
+	err := row.Scan(&status)
+	return status, err
 }
 
-const failEmailJobPermanently = `-- name: FailEmailJobPermanently :exec
+const failEmailJobPermanently = `-- name: FailEmailJobPermanently :one
 UPDATE outbox
 SET status     = 'failed',
-    last_error = $2,
+    last_error = $1,
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
-WHERE id = $1
-  AND status = 'processing'
+WHERE id = $2
+  AND type = 'email_delivery' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $3::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
 type FailEmailJobPermanentlyParams struct {
-	ID        uuid.UUID
 	LastError *string
+	ID        uuid.UUID
+	ClaimID   uuid.UUID
 }
 
-func (q *Queries) FailEmailJobPermanently(ctx context.Context, arg FailEmailJobPermanentlyParams) error {
-	_, err := q.db.Exec(ctx, failEmailJobPermanently, arg.ID, arg.LastError)
-	return err
+func (q *Queries) FailEmailJobPermanently(ctx context.Context, arg FailEmailJobPermanentlyParams) (string, error) {
+	row := q.db.QueryRow(ctx, failEmailJobPermanently, arg.LastError, arg.ID, arg.ClaimID)
+	var status string
+	err := row.Scan(&status)
+	return status, err
 }
 
 const getEmailDelivery = `-- name: GetEmailDelivery :one
@@ -152,6 +197,29 @@ func (q *Queries) GetEmailDelivery(ctx context.Context, id uuid.UUID) (GetEmailD
 		&i.Status,
 	)
 	return i, err
+}
+
+const heartbeatEmailClaim = `-- name: HeartbeatEmailClaim :execrows
+UPDATE outbox
+SET lease_until = clock_timestamp() + make_interval(secs => $1::double precision)
+WHERE type = 'email_delivery'
+  AND status = 'processing'
+  AND id = $2 AND attempt_id = $3::uuid
+  AND outbox_claim_current(attempt_id, $3::uuid, lease_until, execution_deadline)
+`
+
+type HeartbeatEmailClaimParams struct {
+	LeaseSeconds float64
+	ID           uuid.UUID
+	ClaimID      uuid.UUID
+}
+
+func (q *Queries) HeartbeatEmailClaim(ctx context.Context, arg HeartbeatEmailClaimParams) (int64, error) {
+	result, err := q.db.Exec(ctx, heartbeatEmailClaim, arg.LeaseSeconds, arg.ID, arg.ClaimID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const markEmailDeliveryDelivered = `-- name: MarkEmailDeliveryDelivered :execrows
@@ -209,7 +277,7 @@ const noteEmailDeliveryError = `-- name: NoteEmailDeliveryError :exec
 UPDATE email_deliveries
 SET last_error = $2,
     updated_at = now()
-WHERE id = $1
+WHERE id = $1 AND status = 'pending'
 `
 
 type NoteEmailDeliveryErrorParams struct {
@@ -226,14 +294,16 @@ const reclaimStaleEmailJobs = `-- name: ReclaimStaleEmailJobs :execrows
 UPDATE outbox
 SET status = 'pending',
     available_at = now(),
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
 WHERE type = 'email_delivery'
   AND status = 'processing'
-  AND updated_at < now() - interval '10 minutes'
+  AND ((attempt_id IS NULL AND updated_at < now() - interval '10 minutes')
+       OR LEAST(lease_until, execution_deadline) + make_interval(secs => $1::double precision) <= clock_timestamp())
 `
 
-func (q *Queries) ReclaimStaleEmailJobs(ctx context.Context) (int64, error) {
-	result, err := q.db.Exec(ctx, reclaimStaleEmailJobs)
+func (q *Queries) ReclaimStaleEmailJobs(ctx context.Context, graceSeconds float64) (int64, error) {
+	result, err := q.db.Exec(ctx, reclaimStaleEmailJobs, graceSeconds)
 	if err != nil {
 		return 0, err
 	}

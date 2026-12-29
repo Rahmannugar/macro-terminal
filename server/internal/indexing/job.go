@@ -3,11 +3,15 @@ package indexing
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
-	"github.com/Rahmannugar/macro-terminal/server/internal/ai"
+	"github.com/Rahmannugar/macro-terminal/server/internal/config"
 	"github.com/Rahmannugar/macro-terminal/server/internal/indexing/models"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/circuitbreaker"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/telemetry"
 	"github.com/Rahmannugar/macro-terminal/server/internal/vector"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -15,8 +19,6 @@ import (
 
 const (
 	cycleInterval  = 30 * time.Second
-	enqueueLimit   = 16
-	batchSize      = 50
 	maxAttempts    = 8
 	maxCauseLength = 500
 )
@@ -24,15 +26,17 @@ const (
 type Repository interface {
 	EnqueueMissingIndexJobs(ctx context.Context, limit int32) (int64, error)
 	ReclaimStaleIndexJobs(ctx context.Context) (int64, error)
-	ClaimBatch(ctx context.Context, limit int32) ([]models.ClaimedJob, error)
-	Complete(ctx context.Context, id uuid.UUID) error
-	Fail(ctx context.Context, id uuid.UUID, maxAttempts int32, cause string) error
-	Defer(ctx context.Context, id uuid.UUID, delay time.Duration, cause string) error
-	FailPermanently(ctx context.Context, id uuid.UUID, cause string) error
+	ClaimBatch(ctx context.Context, limit int32, timeout time.Duration) ([]models.ClaimedJob, error)
+	Heartbeat(ctx context.Context, attemptID uuid.UUID) error
+	Complete(ctx context.Context, work models.ClaimedJob) error
+	Fail(ctx context.Context, work models.ClaimedJob, maxAttempts int32, cause string) error
+	Defer(ctx context.Context, work models.ClaimedJob, delay time.Duration, cause string) error
+	FailPermanently(ctx context.Context, work models.ClaimedJob, cause string) error
 	Article(ctx context.Context, id uuid.UUID) (models.Article, error)
 }
 
 type Job struct {
+	Limits     config.Worker
 	repository Repository
 	indexer    vector.Indexer
 	enabled    bool
@@ -47,6 +51,7 @@ func NewJob(
 	logger *slog.Logger,
 ) *Job {
 	return &Job{
+		Limits:     config.DefaultWorker(),
 		repository: repository,
 		indexer:    indexer,
 		enabled:    enabled,
@@ -65,13 +70,14 @@ func (job *Job) Wake() {
 func (job *Job) Run(ctx context.Context) error {
 	if !job.enabled {
 		job.logger.InfoContext(ctx,
-			"Article indexing disabled until the AI API key and Ahnlich address are configured",
+			"Article indexing disabled until Ahnlich AI and DB are configured",
 			"event", "indexing.skipped",
 			"reason", "missing_config",
 		)
 		<-ctx.Done()
 		return ctx.Err()
 	}
+	job.Wake()
 	ticker := time.NewTicker(cycleInterval)
 	defer ticker.Stop()
 	for {
@@ -115,11 +121,14 @@ func (job *Job) cycle(ctx context.Context) error {
 	}
 	stats.reclaimed = reclaimed
 
-	enqueued, err := job.repository.EnqueueMissingIndexJobs(ctx, enqueueLimit)
+	enqueued, err := job.repository.EnqueueMissingIndexJobs(ctx, job.Limits.Enqueue)
 	if err != nil {
 		return err
 	}
 	stats.enqueued = enqueued
+	if enqueued == int64(job.Limits.Enqueue) {
+		job.Wake()
+	}
 	if enqueued > 0 {
 		job.logger.InfoContext(ctx,
 			"Queued articles awaiting indexing",
@@ -128,18 +137,42 @@ func (job *Job) cycle(ctx context.Context) error {
 		)
 	}
 
-	claimed, err := job.repository.ClaimBatch(ctx, batchSize)
-	if err != nil {
-		return err
-	}
-	stats.claimed = len(claimed)
-	if len(claimed) == 0 {
-		if stats.reclaimed > 0 {
-			job.logCycle(ctx, stats)
+	var result error
+	for remaining := int(job.Limits.Claim); remaining > 0; {
+		if ctx.Err() != nil {
+			return errors.Join(result, ctx.Err())
 		}
-		return nil
+		limit := min(remaining, job.Limits.Indexing)
+		claimed, err := job.repository.ClaimBatch(ctx, int32(limit), job.Limits.IndexingTimeout)
+		if err != nil {
+			return errors.Join(result, err)
+		}
+		if len(claimed) == 0 {
+			if stats.reclaimed > 0 {
+				job.logCycle(ctx, stats)
+			}
+			return result
+		}
+		stats.claimed = len(claimed)
+		started := time.Now()
+		err = joblease.Run(ctx, job.Limits.IndexingTimeout, func(ctx context.Context) error {
+			return job.repository.Heartbeat(ctx, claimed[0].AttemptID)
+		}, func(ctx context.Context) error {
+			return job.processBatch(ctx, claimed, stats)
+		})
+		telemetry.Processed(ctx, "indexing", started, len(claimed))
+		result = errors.Join(result, err)
+		if len(claimed) < limit {
+			return result
+		}
+		remaining -= len(claimed)
+		stats = cycleStats{}
 	}
+	job.Wake()
+	return result
+}
 
+func (job *Job) processBatch(ctx context.Context, claimed []models.ClaimedJob, stats cycleStats) error {
 	var processErr error
 	loaded := make([]claimedArticle, 0, len(claimed))
 	for _, work := range claimed {
@@ -158,22 +191,35 @@ func (job *Job) cycle(ctx context.Context) error {
 					"article_id", work.ArticleID.String(),
 					"reason", "article_missing",
 				)
-				processErr = errors.Join(processErr, job.repository.FailPermanently(ctx, work.ID, "article not found"))
+				processErr = errors.Join(processErr, job.repository.FailPermanently(ctx, work, "article not found"))
 				continue
 			}
 			stats.failedBackoff++
-			processErr = errors.Join(processErr, err, job.repository.Fail(ctx, work.ID, maxAttempts, truncate(err.Error(), maxCauseLength)))
+			processErr = errors.Join(processErr, err, job.repository.Fail(ctx, work, maxAttempts, truncate(err.Error(), maxCauseLength)))
 			continue
 		}
-		loaded = append(loaded, claimedArticle{
-			claim: work,
-			article: vector.Article{
-				ID:          article.ID,
-				PublishedAt: publishedAt(article),
-				Title:       article.Title,
-				Content:     article.Content,
-			},
-		})
+		input := vector.Article{ID: article.ID, PublishedAt: publishedAt(article), Title: article.Title, Content: article.Content, IndexStartedAt: work.StartedAt}
+		if work.Attempts > 1 {
+			exists, err := job.indexer.HasCurrentVector(ctx, input)
+			if err != nil {
+				processErr = errors.Join(processErr, job.fail(ctx, work, &stats, err))
+				continue
+			}
+			if exists {
+				if err := job.repository.Complete(ctx, work); err != nil {
+					processErr = errors.Join(processErr, err)
+				} else {
+					telemetry.Transition(ctx, "indexing", "reconciled", 1)
+				}
+				continue
+			}
+		}
+		if work.Attempts > maxAttempts {
+			stats.failedPermanent++
+			processErr = errors.Join(processErr, job.repository.FailPermanently(ctx, work, "indexing attempt budget exhausted after interrupted execution"))
+			continue
+		}
+		loaded = append(loaded, claimedArticle{claim: work, article: input})
 	}
 	if len(loaded) == 0 {
 		job.logCycle(ctx, stats)
@@ -186,6 +232,9 @@ func (job *Job) cycle(ctx context.Context) error {
 		articles[index] = item.article
 	}
 	storeErrs, batchErr := job.indexer.StoreArticles(ctx, articles)
+	if batchErr == nil && len(storeErrs) != len(articles) {
+		batchErr = fmt.Errorf("vector store returned %d results for %d articles", len(storeErrs), len(articles))
+	}
 	if batchErr != nil {
 		job.logger.WarnContext(ctx,
 			"Article batch indexing failed",
@@ -211,13 +260,13 @@ func (job *Job) cycle(ctx context.Context) error {
 			processErr = errors.Join(processErr, ctx.Err())
 			break
 		}
-		if index < len(storeErrs) && storeErrs[index] != nil {
+		if storeErrs[index] != nil {
 			if err := job.fail(ctx, item.claim, &stats, storeErrs[index]); err != nil {
 				processErr = errors.Join(processErr, err)
 			}
 			continue
 		}
-		if err := job.repository.Complete(ctx, item.claim.ID); err != nil {
+		if err := job.repository.Complete(ctx, item.claim); err != nil {
 			processErr = errors.Join(processErr, err)
 			continue
 		}
@@ -236,12 +285,18 @@ func (job *Job) cycle(ctx context.Context) error {
 }
 
 func (job *Job) fail(ctx context.Context, work models.ClaimedJob, stats *cycleStats, cause error) error {
-	if deferred, ok := ai.ProviderDeferral(cause); ok {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if errors.Is(cause, vector.ErrSuperseded) {
+		return cause
+	}
+	if deferred, ok := circuitbreaker.Paused(cause); ok {
 		stats.deferred++
-		job.logger.InfoContext(ctx, "Article indexing waiting for embedding allowance", "event", "indexing.deferred",
+		job.logger.InfoContext(ctx, "Article indexing waiting for Ahnlich", "event", "indexing.deferred",
 			"outbox_id", work.ID.String(), "article_id", work.ArticleID.String(), "reason", deferred.Reason,
-			"retry_after_seconds", deferred.Delay.Seconds())
-		return job.repository.Defer(ctx, work.ID, deferred.Delay, truncate(cause.Error(), maxCauseLength))
+			"retry_after_seconds", deferred.After.Seconds())
+		return job.repository.Defer(ctx, work, deferred.After, truncate(cause.Error(), maxCauseLength))
 	}
 	if work.Attempts >= maxAttempts {
 		stats.failedPermanent++
@@ -256,7 +311,7 @@ func (job *Job) fail(ctx context.Context, work models.ClaimedJob, stats *cycleSt
 		"attempts", work.Attempts,
 		"error", truncate(cause.Error(), maxCauseLength),
 	)
-	return job.repository.Fail(ctx, work.ID, maxAttempts, truncate(cause.Error(), maxCauseLength))
+	return job.repository.Fail(ctx, work, maxAttempts, truncate(cause.Error(), maxCauseLength))
 }
 
 func (job *Job) logCycle(ctx context.Context, stats cycleStats) {

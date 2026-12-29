@@ -66,6 +66,13 @@ func run() (runError error) {
 		return fmt.Errorf("connect database: %w", err)
 	}
 	defer databasePool.Close()
+	monitor, cancelMonitor := context.WithCancel(context.Background())
+	defer cancelMonitor()
+	go func() {
+		if err := database.Monitor(monitor, databasePool); err != nil && monitor.Err() == nil {
+			logger.Error("Database monitor stopped", "error", err)
+		}
+	}()
 
 	redisClient, err := cache.Open(cfg.Redis.URL)
 	if err != nil {

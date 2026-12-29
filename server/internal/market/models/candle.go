@@ -33,3 +33,11 @@ type TimeWindow struct {
 	From time.Time
 	To   time.Time
 }
+
+type BackfillClaim struct {
+	ConfigurationID uuid.UUID
+	EntityPairID    uuid.UUID
+	Timeframe       string
+	Window          TimeWindow
+	AttemptID       uuid.UUID
+}

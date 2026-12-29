@@ -10,6 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Rahmannugar/macro-terminal/server/internal/config"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/telemetry"
 	"github.com/Rahmannugar/macro-terminal/server/internal/notification/models"
 	"github.com/Rahmannugar/macro-terminal/server/internal/notification/webhook"
 	"github.com/google/uuid"
@@ -36,42 +39,44 @@ type Repository interface {
 	EnqueueMissingArticleNotifications(ctx context.Context, limit int32) (int64, error)
 	EnqueueMissingCalendarEventNotifications(ctx context.Context, limit int32) (int64, error)
 	ReclaimStaleNotificationJobs(ctx context.Context) (int64, error)
-	ClaimBatch(ctx context.Context, limit int32) ([]models.ClaimedJob, error)
-	Complete(ctx context.Context, id uuid.UUID) error
-	Fail(ctx context.Context, id uuid.UUID, maxAttempts int32, cause string) error
-	FailPermanently(ctx context.Context, id uuid.UUID, cause string) error
-	ArticleSubject(ctx context.Context, id uuid.UUID) (models.Subject, error)
-	CalendarEventSubject(ctx context.Context, id uuid.UUID) (models.Subject, error)
-	FanOutArticle(ctx context.Context, articleID uuid.UUID, title string) (int64, error)
-	FanOutCalendarEvent(ctx context.Context, eventID uuid.UUID, title string) (int64, error)
+	ClaimBatch(ctx context.Context, limit int32, timeout time.Duration) ([]models.ClaimedJob, error)
+	Heartbeat(ctx context.Context, work models.ClaimedJob) error
+	Fail(ctx context.Context, work models.ClaimedJob, maxAttempts int32, cause string) error
+	FailPermanently(ctx context.Context, work models.ClaimedJob, cause string) error
+	CommitFanOut(ctx context.Context, work models.ClaimedJob) (models.FanOutResult, error)
 	EnqueueWebhookDeliveries(ctx context.Context, limit int32) (int64, error)
 	ReclaimStaleWebhookJobs(ctx context.Context) (int64, error)
-	ClaimWebhookBatch(ctx context.Context, limit int32) ([]models.WebhookClaim, error)
-	CompleteWebhookJob(ctx context.Context, id uuid.UUID) error
-	FailWebhookJob(ctx context.Context, id uuid.UUID, maxAttempts int32, cause string) error
-	FailWebhookJobPermanently(ctx context.Context, id uuid.UUID, cause string) error
+	ClaimWebhookBatch(ctx context.Context, limit int32, timeout time.Duration) ([]models.WebhookClaim, error)
+	HeartbeatWebhook(ctx context.Context, work models.WebhookClaim) error
+	CompleteWebhookJob(ctx context.Context, work models.WebhookClaim) error
+	FailWebhookJob(ctx context.Context, work models.WebhookClaim, maxAttempts int32, cause string) error
+	FailWebhookJobPermanently(ctx context.Context, work models.WebhookClaim, cause string) error
 	GetWebhookDelivery(ctx context.Context, notificationID uuid.UUID) (models.WebhookDelivery, error)
 }
 
 type Job struct {
-	repository    Repository
-	logger        *slog.Logger
-	httpClient    *http.Client
-	cipher        *webhook.Cipher
-	clientBaseURL string
-	wake          chan struct{}
+	WebhookTimeout time.Duration
+	FanOutTimeout  time.Duration
+	repository     Repository
+	logger         *slog.Logger
+	httpClient     *http.Client
+	cipher         *webhook.Cipher
+	clientBaseURL  string
+	wake           chan struct{}
 }
 
 // NewJob builds the notification job. A nil cipher (or nil httpClient)
 // disables the webhook delivery phase; in-app fan-out keeps working.
 func NewJob(repository Repository, logger *slog.Logger, httpClient *http.Client, cipher *webhook.Cipher, clientBaseURL string) *Job {
 	return &Job{
-		repository:    repository,
-		logger:        logger,
-		httpClient:    httpClient,
-		cipher:        cipher,
-		clientBaseURL: strings.TrimRight(clientBaseURL, "/"),
-		wake:          make(chan struct{}, 1),
+		WebhookTimeout: config.DefaultWorker().WebhookDeliveryTimeout,
+		FanOutTimeout:  config.DefaultWorker().NotificationFanOutTimeout,
+		repository:     repository,
+		logger:         logger,
+		httpClient:     httpClient,
+		cipher:         cipher,
+		clientBaseURL:  strings.TrimRight(clientBaseURL, "/"),
+		wake:           make(chan struct{}, 1),
 	}
 }
 
@@ -118,6 +123,7 @@ type cycleStats struct {
 	claimed         int
 	fannedOut       int
 	created         int64
+	reused          int64
 	failedBackoff   int
 	failedPermanent int
 
@@ -159,15 +165,25 @@ func (job *Job) cycle(ctx context.Context) error {
 		)
 	}
 
-	claimed, err := job.repository.ClaimBatch(ctx, batchSize)
-	if err != nil {
-		return err
-	}
-	stats.claimed = len(claimed)
-
 	var processErr error
-	for _, work := range claimed {
-		if err := job.process(ctx, work, &stats); err != nil {
+	for range batchSize {
+		claimed, err := job.repository.ClaimBatch(ctx, 1, job.FanOutTimeout)
+		if err != nil {
+			return errors.Join(processErr, err)
+		}
+		if len(claimed) == 0 {
+			break
+		}
+		work := claimed[0]
+		stats.claimed++
+		started := time.Now()
+		err = joblease.Run(ctx, job.FanOutTimeout, func(ctx context.Context) error {
+			return job.repository.Heartbeat(ctx, work)
+		}, func(ctx context.Context) error {
+			return job.process(ctx, work, &stats)
+		})
+		telemetry.Processed(ctx, "notification_fanout", started, 1)
+		if err != nil {
 			job.logger.ErrorContext(ctx,
 				"Notification job handling failed",
 				"event", "notification.job_error",
@@ -177,7 +193,7 @@ func (job *Job) cycle(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			processErr = err
+			processErr = errors.Join(processErr, err)
 		}
 	}
 
@@ -212,15 +228,25 @@ func (job *Job) webhookCycle(ctx context.Context, stats *cycleStats) error {
 	}
 	stats.webhookEnqueued = enqueued
 
-	claimed, err := job.repository.ClaimWebhookBatch(ctx, webhookBatchSize)
-	if err != nil {
-		return err
-	}
-	stats.webhookClaimed = len(claimed)
-
 	var processErr error
-	for _, work := range claimed {
-		if err := job.deliverWebhook(ctx, work, stats); err != nil {
+	for range webhookBatchSize {
+		claimed, err := job.repository.ClaimWebhookBatch(ctx, 1, job.WebhookTimeout)
+		if err != nil {
+			return errors.Join(processErr, err)
+		}
+		if len(claimed) == 0 {
+			break
+		}
+		work := claimed[0]
+		stats.webhookClaimed++
+		started := time.Now()
+		err = joblease.Run(ctx, job.WebhookTimeout, func(ctx context.Context) error {
+			return job.repository.HeartbeatWebhook(ctx, work)
+		}, func(ctx context.Context) error {
+			return job.deliverWebhook(ctx, work, stats)
+		})
+		telemetry.Processed(ctx, "webhook_delivery", started, 1)
+		if err != nil {
 			job.logger.ErrorContext(ctx,
 				"Webhook delivery handling failed",
 				"event", "notification.webhook_job_error",
@@ -241,19 +267,23 @@ func (job *Job) deliverWebhook(
 	work models.WebhookClaim,
 	stats *cycleStats,
 ) error {
+	if work.Attempts > webhookMaxAttempts {
+		stats.webhookFailedPermanent++
+		return job.repository.FailWebhookJobPermanently(ctx, work, "webhook delivery attempt budget exhausted")
+	}
 	delivery, err := job.repository.GetWebhookDelivery(ctx, work.NotificationID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			stats.webhookFailedPermanent++
-			return job.repository.FailWebhookJobPermanently(ctx, work.ID,
+			return job.repository.FailWebhookJobPermanently(ctx, work,
 				truncate("notification not found", maxCauseLength))
 		}
 		stats.webhookFailedBackoff++
-		return errors.Join(err, job.repository.FailWebhookJob(ctx, work.ID, webhookMaxAttempts,
+		return errors.Join(err, job.repository.FailWebhookJob(ctx, work, webhookMaxAttempts,
 			truncate(err.Error(), maxCauseLength)))
 	}
 	if delivery.Channel == nil {
-		if err := job.repository.CompleteWebhookJob(ctx, work.ID); err != nil {
+		if err := job.repository.CompleteWebhookJob(ctx, work); err != nil {
 			return err
 		}
 		stats.webhookDisconnected++
@@ -269,7 +299,7 @@ func (job *Job) deliverWebhook(
 	endpoint, err := job.cipher.Decrypt(delivery.Nonce, delivery.Ciphertext)
 	if err != nil {
 		stats.webhookFailedPermanent++
-		return job.repository.FailWebhookJobPermanently(ctx, work.ID,
+		return job.repository.FailWebhookJobPermanently(ctx, work,
 			truncate(err.Error(), maxCauseLength))
 	}
 	imageURL := ""
@@ -279,11 +309,14 @@ func (job *Job) deliverWebhook(
 	body, err := webhook.Message(*delivery.Channel, delivery.AlertType, delivery.Title, delivery.PairSymbol, job.pageURL(delivery), imageURL)
 	if err != nil {
 		stats.webhookFailedPermanent++
-		return job.repository.FailWebhookJobPermanently(ctx, work.ID,
+		return job.repository.FailWebhookJobPermanently(ctx, work,
 			truncate(err.Error(), maxCauseLength))
 	}
 
 	if err := job.post(ctx, endpoint, body); err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		var rejected *webhookRejectedError
 		if errors.As(err, &rejected) {
 			stats.webhookFailedPermanent++
@@ -295,15 +328,15 @@ func (job *Job) deliverWebhook(
 				"channel", *delivery.Channel,
 				"error", truncate(err.Error(), maxCauseLength),
 			)
-			return job.repository.FailWebhookJobPermanently(ctx, work.ID,
+			return job.repository.FailWebhookJobPermanently(ctx, work,
 				truncate(err.Error(), maxCauseLength))
 		}
 		stats.webhookFailedBackoff++
-		return errors.Join(err, job.repository.FailWebhookJob(ctx, work.ID, webhookMaxAttempts,
+		return errors.Join(err, job.repository.FailWebhookJob(ctx, work, webhookMaxAttempts,
 			truncate(err.Error(), maxCauseLength)))
 	}
 
-	if err := job.repository.CompleteWebhookJob(ctx, work.ID); err != nil {
+	if err := job.repository.CompleteWebhookJob(ctx, work); err != nil {
 		return err
 	}
 	stats.webhookSent++
@@ -338,7 +371,8 @@ func (job *Job) post(ctx context.Context, endpoint string, body []byte) error {
 
 	response, err := job.httpClient.Do(request)
 	if err != nil {
-		return fmt.Errorf("post webhook: %w", err)
+		telemetry.Transition(ctx, "webhook_delivery", "unconfirmed", 1)
+		return errors.New("webhook response was not received")
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, webhookResponseLimit))
@@ -361,23 +395,7 @@ func (job *Job) process(
 	work models.ClaimedJob,
 	stats *cycleStats,
 ) error {
-	var (
-		subject models.Subject
-		created int64
-		err     error
-	)
-	switch work.SubjectType {
-	case subjectArticle:
-		subject, err = job.repository.ArticleSubject(ctx, work.SubjectID)
-		if err == nil {
-			created, err = job.repository.FanOutArticle(ctx, subject.ID, subject.Title)
-		}
-	case subjectCalendarEvent:
-		subject, err = job.repository.CalendarEventSubject(ctx, work.SubjectID)
-		if err == nil {
-			created, err = job.repository.FanOutCalendarEvent(ctx, subject.ID, subject.Title)
-		}
-	default:
+	if work.SubjectType != subjectArticle && work.SubjectType != subjectCalendarEvent {
 		stats.failedPermanent++
 		job.logger.WarnContext(ctx,
 			"Notification payload references an unknown subject type",
@@ -386,11 +404,22 @@ func (job *Job) process(
 			"subject_type", work.SubjectType,
 			"reason", "unknown_subject_type",
 		)
-		return job.repository.FailPermanently(ctx, work.ID,
+		return job.repository.FailPermanently(ctx, work,
 			truncate(fmt.Sprintf("unknown subject type %q", work.SubjectType), maxCauseLength))
 	}
+	if work.Attempts > maxAttempts {
+		stats.failedPermanent++
+		return job.repository.FailPermanently(ctx, work, "notification fan-out attempt budget exhausted after interrupted execution")
+	}
 
+	result, err := job.repository.CommitFanOut(ctx, work)
 	if err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if errors.Is(err, joblease.ErrLost) {
+			return err
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			stats.failedPermanent++
 			job.logger.WarnContext(ctx,
@@ -401,10 +430,14 @@ func (job *Job) process(
 				"subject_id", work.SubjectID,
 				"reason", "subject_missing",
 			)
-			return job.repository.FailPermanently(ctx, work.ID,
+			return job.repository.FailPermanently(ctx, work,
 				truncate(fmt.Sprintf("%s not found", work.SubjectType), maxCauseLength))
 		}
-		stats.failedBackoff++
+		if work.Attempts >= maxAttempts {
+			stats.failedPermanent++
+		} else {
+			stats.failedBackoff++
+		}
 		job.logger.WarnContext(ctx,
 			"Notification attempt failed",
 			"event", "notification.failed",
@@ -414,14 +447,12 @@ func (job *Job) process(
 			"attempts", work.Attempts,
 			"error", truncate(err.Error(), maxCauseLength),
 		)
-		return errors.Join(err, job.repository.Fail(ctx, work.ID, maxAttempts, truncate(err.Error(), maxCauseLength)))
+		return errors.Join(err, job.repository.Fail(ctx, work, maxAttempts, truncate(err.Error(), maxCauseLength)))
 	}
 
-	if err := job.repository.Complete(ctx, work.ID); err != nil {
-		return err
-	}
 	stats.fannedOut++
-	stats.created += created
+	stats.created += result.Created
+	stats.reused += result.Reused
 
 	job.logger.InfoContext(ctx,
 		"Notifications fanned out",
@@ -429,7 +460,8 @@ func (job *Job) process(
 		"outbox_id", work.ID,
 		"subject_type", work.SubjectType,
 		"subject_id", work.SubjectID,
-		"created", created,
+		"created", result.Created,
+		"reused", result.Reused,
 	)
 	return nil
 }
@@ -444,6 +476,7 @@ func (job *Job) logCycle(ctx context.Context, stats cycleStats) {
 		"claimed", stats.claimed,
 		"fanned_out", stats.fannedOut,
 		"created", stats.created,
+		"reused", stats.reused,
 		"failed_backoff", stats.failedBackoff,
 		"failed_permanent", stats.failedPermanent,
 		"webhook_reclaimed", stats.webhookReclaimed,

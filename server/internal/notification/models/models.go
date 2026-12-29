@@ -8,9 +8,15 @@ import (
 
 type ClaimedJob struct {
 	ID          uuid.UUID
+	AttemptID   uuid.UUID
 	SubjectType string
 	SubjectID   uuid.UUID
 	Attempts    int32
+}
+
+type FanOutResult struct {
+	Created int64
+	Reused  int64
 }
 
 type Subject struct {
@@ -36,6 +42,7 @@ type UserChannel struct {
 
 type WebhookClaim struct {
 	ID             uuid.UUID
+	AttemptID      uuid.UUID
 	NotificationID uuid.UUID
 	Attempts       int32
 }

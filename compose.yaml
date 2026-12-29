@@ -48,6 +48,24 @@ services:
       retries: 3
       start_period: 5s
 
+  ahnlich-ai:
+    image: ghcr.io/deven96/ahnlich-ai:latest
+    platform: linux/amd64
+    command: >
+      "ahnlich-ai run --host 0.0.0.0 --without-db
+      --supported-models bge-base-en-v1.5
+      --model-cache-location /root/.ahnlich/models"
+    volumes:
+      - ahnlich-ai-models:/root/.ahnlich/models
+    healthcheck:
+      test: ["CMD-SHELL", "echo 'PING' | ahnlich-cli ahnlich --agent ai --host 127.0.0.1 --port 1370 --no-interactive"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 3m
+    ports:
+      - "127.0.0.1:1371:1370"
+
   otel-collector:
     image: otel/opentelemetry-collector:0.161.0
     command: ["--config=/etc/otelcol/config.yaml"]
@@ -95,6 +113,7 @@ services:
       MACRO_TERMINAL_DATABASE_HOST: postgres
       MACRO_TERMINAL_DATABASE_PORT: 5432
       MACRO_TERMINAL_REDIS_URL: redis://redis:6379/0
+      MACRO_TERMINAL_AHNLICH_AI_ADDR: ahnlich-ai:1370
       MACRO_TERMINAL_AHNLICH_DB_ADDR: ahnlich-db:1369
       MACRO_TERMINAL_AUTH_BASE_URL: http://localhost:8081
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
@@ -111,6 +130,8 @@ services:
       redis:
         condition: service_healthy
       ahnlich-db:
+        condition: service_healthy
+      ahnlich-ai:
         condition: service_healthy
       otel-collector:
         condition: service_started
@@ -132,6 +153,7 @@ services:
       MACRO_TERMINAL_DATABASE_HOST: postgres
       MACRO_TERMINAL_DATABASE_PORT: 5432
       MACRO_TERMINAL_REDIS_URL: redis://redis:6379/0
+      MACRO_TERMINAL_AHNLICH_AI_ADDR: ahnlich-ai:1370
       MACRO_TERMINAL_AHNLICH_DB_ADDR: ahnlich-db:1369
       MACRO_TERMINAL_AUTH_BASE_URL: http://localhost:8081
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
@@ -147,6 +169,8 @@ services:
         condition: service_healthy
       ahnlich-db:
         condition: service_healthy
+      ahnlich-ai:
+        condition: service_healthy
       otel-collector:
         condition: service_started
     init: true
@@ -155,6 +179,7 @@ services:
 volumes:
   postgres-data:
   redis-data:
+  ahnlich-ai-models:
   ahnlich-db-data:
   go-modules:
   go-build-cache:

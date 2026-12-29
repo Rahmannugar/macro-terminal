@@ -16,13 +16,15 @@ import (
 	"github.com/Rahmannugar/macro-terminal/server/internal/normalization"
 	"github.com/Rahmannugar/macro-terminal/server/internal/sources/models"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 type fakeConfigurationSource struct {
 	configurations []models.SourceConfigurationWithSource
 	err            error
-	markErr        error
-	marked         [][]uuid.UUID
+	claimErr       error
+	mu             sync.Mutex
+	attempts       map[uuid.UUID]time.Time
 }
 
 func (source *fakeConfigurationSource) ListSourceConfigurationsWithSource(
@@ -34,23 +36,42 @@ func (source *fakeConfigurationSource) ListSourceConfigurationsWithSource(
 	return source.configurations, nil
 }
 
-func (source *fakeConfigurationSource) MarkSourceConfigurationsRun(
-	_ context.Context,
-	ids []uuid.UUID,
-	runAt time.Time,
-) error {
-	if source.markErr != nil {
-		return source.markErr
+func (source *fakeConfigurationSource) ClaimSourceRun(
+	_ context.Context, id, attempt uuid.UUID, started, _ time.Time, _ time.Duration,
+) (bool, bool, error) {
+	if source.claimErr != nil {
+		return false, false, source.claimErr
 	}
-	source.marked = append(source.marked, append([]uuid.UUID(nil), ids...))
-	for i := range source.configurations {
-		for _, id := range ids {
-			if source.configurations[i].ID == id {
-				timestamp := runAt
-				source.configurations[i].LastRunAt = &timestamp
-			}
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	if source.attempts == nil {
+		source.attempts = make(map[uuid.UUID]time.Time)
+	}
+	source.attempts[attempt] = started
+	return true, false, nil
+}
+
+func (source *fakeConfigurationSource) RenewSourceRun(context.Context, uuid.UUID, uuid.UUID) error {
+	return nil
+}
+
+func (source *fakeConfigurationSource) FinishSourceRun(
+	ctx context.Context, id, attempt uuid.UUID, persist func(context.Context, pgx.Tx) error,
+) error {
+	if persist != nil {
+		if err := persist(ctx, nil); err != nil {
+			return err
 		}
 	}
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	for i := range source.configurations {
+		if source.configurations[i].ID == id {
+			timestamp := source.attempts[attempt]
+			source.configurations[i].LastRunAt = &timestamp
+		}
+	}
+	delete(source.attempts, attempt)
 	return nil
 }
 
@@ -216,41 +237,61 @@ func configuration(id uuid.UUID, name, sourceType, configType string) models.Sou
 	}
 }
 
+type testRunner struct {
+	*Runner
+	articles *fakeArticleStore
+	events   *fakeEventStore
+	candles  *fakeCandleStore
+}
+
 func newTestRunner(
 	source *fakeConfigurationSource,
 	fetcher *fakeSourceFetcher,
 	loader *fakeDictionaryLoader,
-) (*Runner, *time.Time) {
+) (*testRunner, *time.Time) {
 	now := time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC)
-	runner := NewRunner(
-		source, fetcher, loader, &fakeArticleStore{}, &fakeEventStore{},
-		&fakeCandleStore{}, &fakePairSource{}, discardLogger(), DefaultCadences(),
-		nil, 183,
+	runner := &testRunner{articles: &fakeArticleStore{}, events: &fakeEventStore{}, candles: &fakeCandleStore{}}
+	runner.Runner = NewRunner(
+		source, fetcher, loader,
+		func(pgx.Tx, func(func(context.Context))) RunWriters {
+			return RunWriters{
+				Articles: runner.articles.PersistArticles,
+				Events:   runner.events.PersistEvents,
+				Candles:  runner.candles.UpsertCandles,
+			}
+		},
+		2*time.Minute, &fakePairSource{}, discardLogger(), DefaultCadences(), nil, 183,
 	)
 	runner.now = func() time.Time { return now }
 	return runner, &now
 }
 
-func testArticleStore(runner *Runner) *fakeArticleStore {
-	return runner.articles.(*fakeArticleStore)
+func testArticleStore(runner *testRunner) *fakeArticleStore {
+	return runner.articles
 }
 
 func TestRunnerSkipsExpiredArticlesBeforePersistence(t *testing.T) {
 	runner, now := newTestRunner(&fakeConfigurationSource{}, &fakeSourceFetcher{}, &fakeDictionaryLoader{})
 	source := configuration(uuid.New(), "News", "news", "rss")
 	cutoff := now.AddDate(0, 0, -183)
-	runner.storeCandidates(context.Background(), source, nil, []normalization.Candidate{
+	err := runner.storeCandidates(context.Background(), source, nil, []normalization.Candidate{
 		{SourceID: source.SourceID, Title: "Expired", URL: "https://example.com/old", PublishedAt: cutoff.Add(-time.Second)},
 		{SourceID: source.SourceID, Title: "Current", URL: "https://example.com/new", PublishedAt: cutoff},
+	}, RunWriters{
+		Articles:    runner.articles.PersistArticles,
+		afterCommit: func(callback func(context.Context)) { callback(context.Background()) },
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	batches := testArticleStore(runner).stored()
 	if len(batches) != 1 || len(batches[0]) != 1 || batches[0][0].Title != "Current" {
 		t.Fatalf("stored batches = %+v, want only the article at the cutoff", batches)
 	}
 }
 
-func testEventStore(runner *Runner) *fakeEventStore {
-	return runner.events.(*fakeEventStore)
+func testEventStore(runner *testRunner) *fakeEventStore {
+	return runner.events
 }
 
 func TestRunnerFetchesEverythingOnFirstPass(t *testing.T) {
@@ -443,7 +484,7 @@ func TestRunnerAbortsPassWhenScheduleRecordingFails(t *testing.T) {
 	news := configuration(uuid.New(), "CoinDesk", "news", "rss")
 	source := &fakeConfigurationSource{
 		configurations: []models.SourceConfigurationWithSource{news},
-		markErr:        errors.New("database down"),
+		claimErr:       errors.New("database down"),
 	}
 	fetcher := &fakeSourceFetcher{byID: map[uuid.UUID]fakeFetchResult{}}
 	runner, _ := newTestRunner(source, fetcher, &fakeDictionaryLoader{})
@@ -859,7 +900,7 @@ func TestRunnerPersistsCandlesForDueCandleSource(t *testing.T) {
 
 	runner.runDue(context.Background())
 
-	stored := runner.candles.(*fakeCandleStore)
+	stored := runner.candles
 	if len(stored.batches) != 1 || len(stored.batches[0]) != 1 {
 		t.Fatalf("stored batches = %d, want one window of one candle", len(stored.batches))
 	}

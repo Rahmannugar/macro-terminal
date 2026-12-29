@@ -12,8 +12,11 @@ import (
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
+	"github.com/Rahmannugar/macro-terminal/server/internal/config"
 	"github.com/Rahmannugar/macro-terminal/server/internal/hydration/models"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/circuitbreaker"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/telemetry"
 	"github.com/Rahmannugar/macro-terminal/server/internal/ingestion"
 	"github.com/Rahmannugar/macro-terminal/server/internal/normalization"
 	sourcemodels "github.com/Rahmannugar/macro-terminal/server/internal/sources/models"
@@ -23,8 +26,6 @@ import (
 
 const (
 	cycleInterval  = 30 * time.Second
-	enqueueLimit   = 16
-	batchSize      = 8
 	maxAttempts    = 8
 	maxCauseLength = 500
 )
@@ -34,13 +35,15 @@ var errContentExtraction = errors.New("article content extraction failed")
 type Repository interface {
 	EnqueueMissingContentJobs(ctx context.Context, limit int32) (int64, error)
 	ReclaimStaleContentJobs(ctx context.Context) (int64, error)
-	ClaimBatch(ctx context.Context, limit int32) ([]models.ClaimedJob, error)
-	Complete(ctx context.Context, id uuid.UUID) error
-	Fail(ctx context.Context, id uuid.UUID, maxAttempts int32, cause string) error
-	Defer(ctx context.Context, id uuid.UUID, delay time.Duration, cause string) error
-	FailPermanently(ctx context.Context, id uuid.UUID, cause string) error
+	ClaimBatch(ctx context.Context, limit int32, timeout time.Duration) ([]models.ClaimedJob, error)
+	Heartbeat(ctx context.Context, work models.ClaimedJob) error
+	Complete(ctx context.Context, work models.ClaimedJob) error
+	Fail(ctx context.Context, work models.ClaimedJob, maxAttempts int32, cause string) error
+	Defer(ctx context.Context, work models.ClaimedJob, delay time.Duration, cause string) error
+	FailPermanently(ctx context.Context, work models.ClaimedJob, cause string) error
+	ContentIsSufficient(ctx context.Context, id uuid.UUID) (bool, error)
 	ContentTarget(ctx context.Context, id uuid.UUID) (models.ContentTarget, error)
-	StoreContent(ctx context.Context, id uuid.UUID, content string) (int64, error)
+	CommitContent(ctx context.Context, work models.ClaimedJob, content string) (int64, error)
 }
 
 type Fetcher interface {
@@ -48,6 +51,7 @@ type Fetcher interface {
 }
 
 type Job struct {
+	Limits     config.Worker
 	repository Repository
 	fetcher    Fetcher
 	logger     *slog.Logger
@@ -56,6 +60,7 @@ type Job struct {
 
 func NewJob(repository Repository, fetcher Fetcher, logger *slog.Logger) *Job {
 	return &Job{
+		Limits:     config.DefaultWorker(),
 		repository: repository,
 		fetcher:    fetcher,
 		logger:     logger,
@@ -71,6 +76,7 @@ func (job *Job) Wake() {
 }
 
 func (job *Job) Run(ctx context.Context) error {
+	job.Wake()
 	ticker := time.NewTicker(cycleInterval)
 	defer ticker.Stop()
 	for {
@@ -109,11 +115,14 @@ func (job *Job) cycle(ctx context.Context) error {
 	}
 	stats.reclaimed = reclaimed
 
-	enqueued, err := job.repository.EnqueueMissingContentJobs(ctx, enqueueLimit)
+	enqueued, err := job.repository.EnqueueMissingContentJobs(ctx, job.Limits.Enqueue)
 	if err != nil {
 		return err
 	}
 	stats.enqueued = enqueued
+	if enqueued == int64(job.Limits.Enqueue) {
+		job.Wake()
+	}
 	if enqueued > 0 {
 		job.logger.InfoContext(ctx,
 			"Queued articles awaiting content hydration",
@@ -122,35 +131,36 @@ func (job *Job) cycle(ctx context.Context) error {
 		)
 	}
 
-	claimed, err := job.repository.ClaimBatch(ctx, batchSize)
-	if err != nil {
-		return err
+	stats.claimed, err = joblease.Drain(ctx, int(job.Limits.Claim), job.Limits.Hydration,
+		func(ctx context.Context, limit int32) ([]models.ClaimedJob, error) {
+			return job.repository.ClaimBatch(ctx, limit, job.Limits.HydrationTimeout)
+		}, job.runClaim, func(item cycleStats) {
+			stats.hydrated += item.hydrated
+			stats.failedBackoff += item.failedBackoff
+			stats.failedPermanent += item.failedPermanent
+			stats.deferred += item.deferred
+		})
+	if stats.claimed == int(job.Limits.Claim) {
+		job.Wake()
 	}
-	stats.claimed = len(claimed)
-	if len(claimed) == 0 {
-		if stats.reclaimed > 0 {
-			job.logCycle(ctx, stats)
-		}
-		return nil
+	if stats.claimed > 0 || stats.reclaimed > 0 {
+		job.logCycle(ctx, stats)
 	}
+	return err
+}
 
-	var processErr error
-	for _, work := range claimed {
-		if err := job.process(ctx, work, &stats); err != nil {
-			job.logger.ErrorContext(ctx,
-				"Content hydration job handling failed",
-				"event", "hydration.job_error",
-				"outbox_id", work.ID.String(),
-				"error", err,
-			)
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			processErr = err
-		}
+func (job *Job) runClaim(ctx context.Context, work models.ClaimedJob) (cycleStats, error) {
+	var stats cycleStats
+	defer telemetry.Processed(ctx, "hydration", time.Now(), 1)
+	err := joblease.Run(ctx, job.Limits.HydrationTimeout, func(ctx context.Context) error {
+		return job.repository.Heartbeat(ctx, work)
+	}, func(ctx context.Context) error {
+		return job.process(ctx, work, &stats)
+	})
+	if err != nil && ctx.Err() == nil {
+		job.logger.ErrorContext(ctx, "Article job handling failed", "event", "hydration.job_error", "outbox_id", work.ID.String(), "error", err)
 	}
-	job.logCycle(ctx, stats)
-	return processErr
+	return stats, err
 }
 
 func (job *Job) process(
@@ -158,6 +168,26 @@ func (job *Job) process(
 	work models.ClaimedJob,
 	stats *cycleStats,
 ) error {
+	if work.Attempts > 1 {
+		sufficient, err := job.repository.ContentIsSufficient(ctx, work.ArticleID)
+		if err != nil {
+			return job.backoff(ctx, work, stats, err)
+		}
+		if sufficient {
+			if err := job.repository.Complete(ctx, work); err != nil {
+				return err
+			}
+			telemetry.Transition(ctx, "hydration", "reconciled", 1)
+			return nil
+		}
+	}
+	if work.Attempts > maxAttempts {
+		if err := job.repository.FailPermanently(ctx, work, "hydration attempt budget exhausted after interrupted execution"); err != nil {
+			return err
+		}
+		stats.failedPermanent++
+		return nil
+	}
 	target, err := job.repository.ContentTarget(ctx, work.ArticleID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -169,7 +199,7 @@ func (job *Job) process(
 				"article_id", work.ArticleID.String(),
 				"reason", "article_missing",
 			)
-			return job.repository.FailPermanently(ctx, work.ID,
+			return job.repository.FailPermanently(ctx, work,
 				truncate(fmt.Sprintf("article %s not found", work.ArticleID), maxCauseLength))
 		}
 		return job.backoff(ctx, work, stats, err)
@@ -180,11 +210,14 @@ func (job *Job) process(
 	request, err := articleRequest(target)
 	if err != nil {
 		stats.failedPermanent++
-		return job.repository.FailPermanently(ctx, work.ID,
+		return job.repository.FailPermanently(ctx, work,
 			truncate(err.Error(), maxCauseLength))
 	}
 
 	result, err := job.fetcher.FetchArticle(ctx, request)
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
 	if err != nil {
 		err = publisherFailure(target.ArticleURL, err)
 		if _, paused := circuitbreaker.Paused(err); paused {
@@ -201,7 +234,7 @@ func (job *Job) process(
 				"article_id", work.ArticleID.String(),
 				"error", truncate(err.Error(), maxCauseLength),
 			)
-			return job.repository.FailPermanently(ctx, work.ID,
+			return job.repository.FailPermanently(ctx, work,
 				truncate(err.Error(), maxCauseLength))
 		}
 		return job.backoff(ctx, work, stats, err)
@@ -225,16 +258,13 @@ func (job *Job) process(
 			"reason", "content_extraction_failed",
 			"error", truncate(err.Error(), maxCauseLength),
 		)
-		return job.repository.FailPermanently(ctx, work.ID,
+		return job.repository.FailPermanently(ctx, work,
 			truncate(err.Error(), maxCauseLength))
 	}
 
-	stored, err := job.repository.StoreContent(ctx, work.ArticleID, content)
+	stored, err := job.repository.CommitContent(ctx, work, content)
 	if err != nil {
 		return job.backoff(ctx, work, stats, err)
-	}
-	if err := job.repository.Complete(ctx, work.ID); err != nil {
-		return err
 	}
 	stats.hydrated += stored
 
@@ -254,12 +284,27 @@ func (job *Job) backoff(
 	stats *cycleStats,
 	cause error,
 ) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if errors.Is(cause, joblease.ErrLost) {
+		return cause
+	}
 	if pause, ok := circuitbreaker.Paused(cause); ok {
+		if pause.Reason == "publisher_access_blocked" || ((pause.Reason == "publisher_throttled" || pause.Reason == "provider_unavailable") && work.Deferrals >= maxAttempts-1) {
+			stats.failedPermanent++
+			job.logger.WarnContext(ctx, "Stopped article fetching for unavailable publisher", "event", "hydration.failed", "reason", pause.Reason, "outbox_id", work.ID.String(), "article_id", work.ArticleID.String(), "deferrals", work.Deferrals)
+			return job.repository.FailPermanently(ctx, work, truncate(cause.Error(), maxCauseLength))
+		}
 		stats.deferred++
 		job.logger.InfoContext(ctx, "Article fetching paused for publisher", "event", "hydration.deferred", "outbox_id", work.ID.String(), "article_id", work.ArticleID.String(), "reason", pause.Reason, "dependency_scope", pause.Scope, "retry_after_seconds", pause.After.Seconds())
-		return job.repository.Defer(ctx, work.ID, pause.After, truncate(cause.Error(), maxCauseLength))
+		return job.repository.Defer(ctx, work, pause.After, truncate(cause.Error(), maxCauseLength))
 	}
-	stats.failedBackoff++
+	if work.Attempts >= maxAttempts {
+		stats.failedPermanent++
+	} else {
+		stats.failedBackoff++
+	}
 	job.logger.WarnContext(ctx,
 		"Content hydration attempt failed",
 		"event", "hydration.failed",
@@ -269,7 +314,7 @@ func (job *Job) backoff(
 		"attempts", work.Attempts,
 		"error", truncate(cause.Error(), maxCauseLength),
 	)
-	return errors.Join(cause, job.repository.Fail(ctx, work.ID, maxAttempts, truncate(cause.Error(), maxCauseLength)))
+	return errors.Join(cause, job.repository.Fail(ctx, work, maxAttempts, truncate(cause.Error(), maxCauseLength)))
 }
 
 type publisherError struct {

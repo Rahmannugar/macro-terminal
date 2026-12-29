@@ -147,7 +147,7 @@ func (client *geminiClient) generate(ctx context.Context, requestBody generateRe
 		if response.StatusCode == 429 {
 			failure := quotaFailure(429, errorMessage(body), time.Now())
 			if deferred, ok := ProviderDeferral(failure); ok {
-				deferred.Delay = max(deferred.Delay, embeddingRetryAfter(response.Header.Get("Retry-After"), body))
+				deferred.Delay = max(deferred.Delay, providerRetryAfter(response.Header.Get("Retry-After"), body))
 			}
 			return generateResponse{}, failure
 		}

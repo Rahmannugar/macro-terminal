@@ -10,6 +10,7 @@ import (
 	marketmodels "github.com/Rahmannugar/macro-terminal/server/internal/market/models"
 	marketdb "github.com/Rahmannugar/macro-terminal/server/internal/market/repositories/generated"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -37,6 +38,23 @@ func (repository *CandleRepository) UpsertCandles(
 		return 0, fmt.Errorf("begin candle upsert: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	count, err := repository.UpsertCandlesInTx(ctx, tx, candles)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit candle upsert: %w", err)
+	}
+	return count, nil
+}
+
+func (repository *CandleRepository) UpsertCandlesInTx(
+	ctx context.Context, tx pgx.Tx, candles []marketmodels.PersistCandle,
+) (int64, error) {
+	if len(candles) == 0 {
+		return 0, nil
+	}
 
 	queries := repository.queries.WithTx(tx)
 	for _, candle := range candles {
@@ -70,9 +88,6 @@ func (repository *CandleRepository) UpsertCandles(
 		if err != nil {
 			return 0, fmt.Errorf("upsert candle: %w", err)
 		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return 0, fmt.Errorf("commit candle upsert: %w", err)
 	}
 	return int64(len(candles)), nil
 }
@@ -194,7 +209,17 @@ func (repository *CandleRepository) RecordBackfillCheck(
 	timeframe string,
 	window marketmodels.TimeWindow,
 ) error {
-	err := repository.queries.RecordBackfillCheck(ctx, marketdb.RecordBackfillCheckParams{
+	return recordBackfillCheck(ctx, repository.queries, entityPairID, timeframe, window)
+}
+
+func recordBackfillCheck(
+	ctx context.Context,
+	queries *marketdb.Queries,
+	entityPairID uuid.UUID,
+	timeframe string,
+	window marketmodels.TimeWindow,
+) error {
+	err := queries.RecordBackfillCheck(ctx, marketdb.RecordBackfillCheckParams{
 		ID:           uuid.New(),
 		EntityPairID: entityPairID,
 		Timeframe:    timeframe,

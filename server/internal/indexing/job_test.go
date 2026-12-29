@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Rahmannugar/macro-terminal/server/internal/ai"
 	"github.com/Rahmannugar/macro-terminal/server/internal/indexing/models"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/circuitbreaker"
 	"github.com/Rahmannugar/macro-terminal/server/internal/vector"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -22,11 +22,11 @@ type failureRecord struct {
 	cause       string
 }
 
-func TestQuotaDeferralDoesNotExhaustJobAttempts(t *testing.T) {
+func TestAhnlichPauseDoesNotExhaustJobAttempts(t *testing.T) {
 	articleID := uuid.New()
 	work := models.ClaimedJob{ID: uuid.New(), ArticleID: articleID, Attempts: maxAttempts}
 	repository := &fakeRepository{claimed: []models.ClaimedJob{work}, articles: map[uuid.UUID]models.Article{articleID: {ID: articleID, Title: "title"}}}
-	indexer := &fakeIndexer{itemErrs: []error{&ai.DeferredError{Reason: "local_budget", Delay: time.Minute}}}
+	indexer := &fakeIndexer{itemErrs: []error{&circuitbreaker.PauseError{Reason: "vector_service_unavailable", After: time.Minute}}}
 	if err := newTestJob(repository, indexer).cycle(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -35,9 +35,10 @@ func TestQuotaDeferralDoesNotExhaustJobAttempts(t *testing.T) {
 	}
 }
 
+const batchSize = 200
+
 type fakeRepository struct {
 	claimed    []models.ClaimedJob
-	batches    [][]models.ClaimedJob
 	claimCalls int
 	articles   map[uuid.UUID]models.Article
 	articleErr error
@@ -47,8 +48,8 @@ type fakeRepository struct {
 	deferred   []failureRecord
 }
 
-func (repository *fakeRepository) Defer(_ context.Context, id uuid.UUID, _ time.Duration, cause string) error {
-	repository.deferred = append(repository.deferred, failureRecord{id: id, cause: cause})
+func (repository *fakeRepository) Defer(_ context.Context, work models.ClaimedJob, _ time.Duration, cause string) error {
+	repository.deferred = append(repository.deferred, failureRecord{id: work.ID, cause: cause})
 	return nil
 }
 
@@ -60,28 +61,26 @@ func (repository *fakeRepository) ReclaimStaleIndexJobs(context.Context) (int64,
 	return 0, nil
 }
 
-func (repository *fakeRepository) ClaimBatch(context.Context, int32) ([]models.ClaimedJob, error) {
+func (repository *fakeRepository) ClaimBatch(_ context.Context, limit int32, _ time.Duration) ([]models.ClaimedJob, error) {
 	repository.claimCalls++
-	if len(repository.batches) > 0 {
-		batch := repository.batches[0]
-		repository.batches = repository.batches[1:]
-		return batch, nil
-	}
-	return repository.claimed, nil
+	count := min(len(repository.claimed), int(limit))
+	claimed := repository.claimed[:count]
+	repository.claimed = repository.claimed[count:]
+	return claimed, nil
 }
 
-func (repository *fakeRepository) Complete(_ context.Context, id uuid.UUID) error {
-	repository.completed = append(repository.completed, id)
+func (repository *fakeRepository) Complete(_ context.Context, work models.ClaimedJob) error {
+	repository.completed = append(repository.completed, work.ID)
 	return nil
 }
 
-func (repository *fakeRepository) Fail(_ context.Context, id uuid.UUID, maxAttempts int32, cause string) error {
-	repository.failures = append(repository.failures, failureRecord{id: id, maxAttempts: maxAttempts, cause: cause})
+func (repository *fakeRepository) Fail(_ context.Context, work models.ClaimedJob, maxAttempts int32, cause string) error {
+	repository.failures = append(repository.failures, failureRecord{id: work.ID, maxAttempts: maxAttempts, cause: cause})
 	return nil
 }
 
-func (repository *fakeRepository) FailPermanently(_ context.Context, id uuid.UUID, cause string) error {
-	repository.permanents = append(repository.permanents, failureRecord{id: id, cause: cause})
+func (repository *fakeRepository) FailPermanently(_ context.Context, work models.ClaimedJob, cause string) error {
+	repository.permanents = append(repository.permanents, failureRecord{id: work.ID, cause: cause})
 	return nil
 }
 
@@ -96,11 +95,19 @@ func (repository *fakeRepository) Article(_ context.Context, id uuid.UUID) (mode
 	return article, nil
 }
 
+func (*fakeRepository) Heartbeat(context.Context, uuid.UUID) error { return nil }
+
 type fakeIndexer struct {
+	exists   bool
+	largest  int
 	err      error
 	itemErrs []error
 	calls    int
 	last     vector.Article
+}
+
+func (indexer *fakeIndexer) HasCurrentVector(context.Context, vector.Article) (bool, error) {
+	return indexer.exists, nil
 }
 
 func (indexer *fakeIndexer) StoreArticle(_ context.Context, article vector.Article) error {
@@ -110,6 +117,7 @@ func (indexer *fakeIndexer) StoreArticle(_ context.Context, article vector.Artic
 }
 
 func (indexer *fakeIndexer) StoreArticles(_ context.Context, articles []vector.Article) ([]error, error) {
+	indexer.largest = max(indexer.largest, len(articles))
 	if indexer.err != nil {
 		return nil, indexer.err
 	}
@@ -135,6 +143,21 @@ func testLogger() *slog.Logger {
 
 func newTestJob(repository *fakeRepository, indexer *fakeIndexer) *Job {
 	return NewJob(repository, indexer, true, testLogger())
+}
+
+func TestCycleReconcilesSavedVectorWithoutRepeatingInference(t *testing.T) {
+	work := models.ClaimedJob{ID: uuid.New(), ArticleID: uuid.New(), Attempts: maxAttempts + 1}
+	repository := &fakeRepository{
+		claimed:  []models.ClaimedJob{work},
+		articles: map[uuid.UUID]models.Article{work.ArticleID: {ID: work.ArticleID, Title: "Indexed"}},
+	}
+	indexer := &fakeIndexer{exists: true}
+	if err := newTestJob(repository, indexer).cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(repository.completed) != 1 || repository.completed[0] != work.ID || indexer.calls != 0 {
+		t.Fatalf("completed = %v, inference calls = %d", repository.completed, indexer.calls)
+	}
 }
 
 func TestCycleIndexesClaimedArticle(t *testing.T) {
@@ -268,7 +291,7 @@ func TestCycleRetriesTransientArticleErrors(t *testing.T) {
 	}
 }
 
-func TestCycleClaimsOneBatchPerTick(t *testing.T) {
+func TestFullClaimWakesAnotherCycleWithoutWaitingForTick(t *testing.T) {
 	articles := map[uuid.UUID]models.Article{}
 	fill := func(n int) []models.ClaimedJob {
 		batch := make([]models.ClaimedJob, 0, n)
@@ -280,49 +303,25 @@ func TestCycleClaimsOneBatchPerTick(t *testing.T) {
 		return batch
 	}
 	repository := &fakeRepository{
-		batches:  [][]models.ClaimedJob{fill(batchSize), fill(2)},
+		claimed:  append(fill(batchSize), fill(2)...),
 		articles: articles,
 	}
 	indexer := &fakeIndexer{}
 
-	if err := newTestJob(repository, indexer).cycle(t.Context()); err != nil {
-		t.Fatalf("cycle: %v", err)
+	job := newTestJob(repository, indexer)
+	if err := job.cycle(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-
-	if repository.claimCalls != 1 {
-		t.Errorf("claim calls = %d, want 1 (one batch per tick leaves the rest for the next)", repository.claimCalls)
+	select {
+	case <-job.wake:
+	default:
+		t.Fatal("no immediate wake after full claim")
 	}
-	if indexer.calls != batchSize {
-		t.Errorf("store calls = %d, want %d", indexer.calls, batchSize)
+	if err := job.cycle(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	if len(repository.completed) != batchSize {
-		t.Errorf("completed = %d, want %d", len(repository.completed), batchSize)
-	}
-}
-
-func TestCycleStopsAfterOneBatchEvenWhenQueueStillHasWork(t *testing.T) {
-	articles := map[uuid.UUID]models.Article{}
-	batch := make([]models.ClaimedJob, 0, batchSize)
-	for i := 0; i < batchSize; i++ {
-		articleID := uuid.New()
-		batch = append(batch, models.ClaimedJob{ID: uuid.New(), ArticleID: articleID, Attempts: 1})
-		articles[articleID] = models.Article{ID: articleID, Title: "title", Content: "content"}
-	}
-	repository := &fakeRepository{
-		batches:  [][]models.ClaimedJob{batch, nil},
-		articles: articles,
-	}
-	indexer := &fakeIndexer{}
-
-	if err := newTestJob(repository, indexer).cycle(t.Context()); err != nil {
-		t.Fatalf("cycle: %v", err)
-	}
-
-	if repository.claimCalls != 1 {
-		t.Errorf("claim calls = %d, want 1 (stop after one batch to respect rate limits)", repository.claimCalls)
-	}
-	if indexer.calls != batchSize {
-		t.Errorf("store calls = %d, want %d", indexer.calls, batchSize)
+	if len(job.wake) != 0 || repository.claimCalls != 21 || indexer.calls != batchSize+2 || len(repository.completed) != batchSize+2 || indexer.largest != 10 {
+		t.Fatalf("claims=%d completed=%d batch=%d", repository.claimCalls, len(repository.completed), indexer.largest)
 	}
 }
 
@@ -335,7 +334,7 @@ func TestCycleBatchFailureSendsEveryClaimedRowBack(t *testing.T) {
 		articles[articleID] = models.Article{ID: articleID, Title: "title", Content: "content"}
 	}
 	repository := &fakeRepository{claimed: batch, articles: articles}
-	indexer := &fakeIndexer{err: errors.New("embedding quota exceeded")}
+	indexer := &fakeIndexer{err: errors.New("inference failed")}
 
 	if err := newTestJob(repository, indexer).cycle(t.Context()); err != nil {
 		t.Fatalf("cycle: %v", err)
@@ -345,7 +344,7 @@ func TestCycleBatchFailureSendsEveryClaimedRowBack(t *testing.T) {
 		t.Fatalf("failures = %d, want every claimed row sent back", len(repository.failures))
 	}
 	for _, failure := range repository.failures {
-		if failure.cause != "embedding quota exceeded" || failure.maxAttempts != maxAttempts {
+		if failure.cause != "inference failed" || failure.maxAttempts != maxAttempts {
 			t.Errorf("failure = %+v, want the batch cause and the attempt budget", failure)
 		}
 	}

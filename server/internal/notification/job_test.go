@@ -60,59 +60,42 @@ func (repository *fakeRepository) ReclaimStaleNotificationJobs(context.Context) 
 	return 0, nil
 }
 
-func (repository *fakeRepository) ClaimBatch(context.Context, int32) ([]models.ClaimedJob, error) {
+func (repository *fakeRepository) ClaimBatch(_ context.Context, limit int32, _ time.Duration) ([]models.ClaimedJob, error) {
 	repository.claimCalls++
-	return repository.claimed, nil
+	count := min(len(repository.claimed), int(limit))
+	claimed := repository.claimed[:count]
+	repository.claimed = repository.claimed[count:]
+	return claimed, nil
 }
 
-func (repository *fakeRepository) Complete(_ context.Context, id uuid.UUID) error {
-	repository.completed = append(repository.completed, id)
+func (*fakeRepository) Heartbeat(context.Context, models.ClaimedJob) error { return nil }
+
+func (repository *fakeRepository) Fail(_ context.Context, work models.ClaimedJob, maxAttempts int32, cause string) error {
+	repository.failures = append(repository.failures, failureRecord{id: work.ID, maxAttempts: maxAttempts, cause: cause})
 	return nil
 }
 
-func (repository *fakeRepository) Fail(_ context.Context, id uuid.UUID, maxAttempts int32, cause string) error {
-	repository.failures = append(repository.failures, failureRecord{id: id, maxAttempts: maxAttempts, cause: cause})
+func (repository *fakeRepository) FailPermanently(_ context.Context, work models.ClaimedJob, cause string) error {
+	repository.permanents = append(repository.permanents, failureRecord{id: work.ID, cause: cause})
 	return nil
 }
 
-func (repository *fakeRepository) FailPermanently(_ context.Context, id uuid.UUID, cause string) error {
-	repository.permanents = append(repository.permanents, failureRecord{id: id, cause: cause})
-	return nil
-}
-
-func (repository *fakeRepository) subject(id uuid.UUID) (models.Subject, error) {
+func (repository *fakeRepository) CommitFanOut(_ context.Context, work models.ClaimedJob) (models.FanOutResult, error) {
 	if repository.subjectErr != nil {
-		return models.Subject{}, repository.subjectErr
+		return models.FanOutResult{}, repository.subjectErr
 	}
-	subject, ok := repository.subjects[id]
-	if !ok {
-		return models.Subject{}, fmt.Errorf("subject %s: %w", id, pgx.ErrNoRows)
+	if _, ok := repository.subjects[work.SubjectID]; !ok {
+		return models.FanOutResult{}, fmt.Errorf("subject %s: %w", work.SubjectID, pgx.ErrNoRows)
 	}
-	return subject, nil
-}
-
-func (repository *fakeRepository) ArticleSubject(_ context.Context, id uuid.UUID) (models.Subject, error) {
-	return repository.subject(id)
-}
-
-func (repository *fakeRepository) CalendarEventSubject(_ context.Context, id uuid.UUID) (models.Subject, error) {
-	return repository.subject(id)
-}
-
-func (repository *fakeRepository) FanOutArticle(_ context.Context, articleID uuid.UUID, title string) (int64, error) {
 	repository.fanOutCalls++
 	if repository.fanOutErr != nil {
-		return 0, repository.fanOutErr
+		return models.FanOutResult{}, repository.fanOutErr
 	}
-	return repository.fanOutArticle, nil
-}
-
-func (repository *fakeRepository) FanOutCalendarEvent(_ context.Context, eventID uuid.UUID, title string) (int64, error) {
-	repository.fanOutCalls++
-	if repository.fanOutErr != nil {
-		return 0, repository.fanOutErr
+	repository.completed = append(repository.completed, work.ID)
+	if work.SubjectType == subjectCalendarEvent {
+		return models.FanOutResult{Created: repository.fanOutEvent}, nil
 	}
-	return repository.fanOutEvent, nil
+	return models.FanOutResult{Created: repository.fanOutArticle}, nil
 }
 
 func (repository *fakeRepository) EnqueueWebhookDeliveries(context.Context, int32) (int64, error) {
@@ -123,23 +106,28 @@ func (repository *fakeRepository) ReclaimStaleWebhookJobs(context.Context) (int6
 	return 0, nil
 }
 
-func (repository *fakeRepository) ClaimWebhookBatch(context.Context, int32) ([]models.WebhookClaim, error) {
+func (repository *fakeRepository) ClaimWebhookBatch(_ context.Context, limit int32, _ time.Duration) ([]models.WebhookClaim, error) {
 	repository.webhookClaimCalls++
-	return repository.webhookClaimed, nil
+	count := min(len(repository.webhookClaimed), int(limit))
+	claimed := repository.webhookClaimed[:count]
+	repository.webhookClaimed = repository.webhookClaimed[count:]
+	return claimed, nil
 }
 
-func (repository *fakeRepository) CompleteWebhookJob(_ context.Context, id uuid.UUID) error {
-	repository.webhookCompleted = append(repository.webhookCompleted, id)
+func (*fakeRepository) HeartbeatWebhook(context.Context, models.WebhookClaim) error { return nil }
+
+func (repository *fakeRepository) CompleteWebhookJob(_ context.Context, work models.WebhookClaim) error {
+	repository.webhookCompleted = append(repository.webhookCompleted, work.ID)
 	return nil
 }
 
-func (repository *fakeRepository) FailWebhookJob(_ context.Context, id uuid.UUID, maxAttempts int32, cause string) error {
-	repository.webhookFailures = append(repository.webhookFailures, failureRecord{id: id, maxAttempts: maxAttempts, cause: cause})
+func (repository *fakeRepository) FailWebhookJob(_ context.Context, work models.WebhookClaim, maxAttempts int32, cause string) error {
+	repository.webhookFailures = append(repository.webhookFailures, failureRecord{id: work.ID, maxAttempts: maxAttempts, cause: cause})
 	return nil
 }
 
-func (repository *fakeRepository) FailWebhookJobPermanently(_ context.Context, id uuid.UUID, cause string) error {
-	repository.webhookPermanents = append(repository.webhookPermanents, failureRecord{id: id, cause: cause})
+func (repository *fakeRepository) FailWebhookJobPermanently(_ context.Context, work models.WebhookClaim, cause string) error {
+	repository.webhookPermanents = append(repository.webhookPermanents, failureRecord{id: work.ID, cause: cause})
 	return nil
 }
 
@@ -448,6 +436,30 @@ func TestCycleRetriesWebhookOnServerError(t *testing.T) {
 	}
 	if len(repository.webhookCompleted) != 0 || len(repository.webhookPermanents) != 0 {
 		t.Errorf("completed = %v permanents = %v, want none", repository.webhookCompleted, repository.webhookPermanents)
+	}
+}
+
+func TestCycleRetriesWebhookWhenResponseIsLost(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer server.Close()
+	cipher := testCipher(t)
+	jobID, notificationID := uuid.New(), uuid.New()
+	repo := &fakeRepository{
+		webhookClaimed: []models.WebhookClaim{{ID: jobID, NotificationID: notificationID, Attempts: 1}},
+		webhookDeliveries: map[uuid.UUID]models.WebhookDelivery{
+			notificationID: webhookDeliveryFixture(t, cipher, server.URL, webhook.ChannelSlack, notificationID),
+		},
+	}
+	err := NewJob(repo, testLogger(), server.Client(), cipher, "http://localhost:5173").cycle(t.Context())
+	if err == nil || len(repo.webhookFailures) != 1 || len(repo.webhookCompleted) != 0 || len(repo.webhookPermanents) != 0 {
+		t.Fatalf("lost response: error=%v, retries=%v, completed=%v, permanent=%v", err, repo.webhookFailures, repo.webhookCompleted, repo.webhookPermanents)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/exaring/otelpgx"
+	"github.com/jackc/pgx/v5/multitracer"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -20,7 +21,11 @@ func Open(ctx context.Context, connectionString string, maxConns int32) (*pgxpoo
 	}
 	config.MaxConns = maxConns
 	config.MinConns = minimumConnections
-	config.ConnConfig.Tracer = otelpgx.NewTracer(otelpgx.WithDisableSQLStatementInAttributes())
+	metrics, err := newQueryMetrics()
+	if err != nil {
+		return nil, err
+	}
+	config.ConnConfig.Tracer = multitracer.New(otelpgx.NewTracer(otelpgx.WithDisableSQLStatementInAttributes()), metrics)
 
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {

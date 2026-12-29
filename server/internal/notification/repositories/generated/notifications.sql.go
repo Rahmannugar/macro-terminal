@@ -19,30 +19,47 @@ WITH due AS (
       AND status = 'pending'
       AND available_at <= now()
     ORDER BY available_at, id
-    LIMIT $1
+    LIMIT $4
     FOR UPDATE SKIP LOCKED
 )
 UPDATE outbox
 SET status     = 'processing',
     attempts   = outbox.attempts + 1,
+    attempt_id = $1::uuid,
+    lease_until = clock_timestamp() + make_interval(secs => $2::double precision),
+    execution_deadline = clock_timestamp() + make_interval(secs => $3::double precision),
     updated_at = now()
 FROM due
 WHERE outbox.id = due.id
 RETURNING outbox.id,
           (outbox.payload->>'subject_type')::text AS subject_type,
           (outbox.payload->>'subject_id')::uuid AS subject_id,
-          outbox.attempts
+          outbox.attempts,
+          EXTRACT(EPOCH FROM (now() - outbox.available_at))::float8 AS wait_seconds
 `
+
+type ClaimNotificationBatchParams struct {
+	ClaimID        uuid.UUID
+	LeaseSeconds   float64
+	TimeoutSeconds float64
+	BatchLimit     int32
+}
 
 type ClaimNotificationBatchRow struct {
 	ID          uuid.UUID
 	SubjectType string
 	SubjectID   uuid.UUID
 	Attempts    int32
+	WaitSeconds float64
 }
 
-func (q *Queries) ClaimNotificationBatch(ctx context.Context, limit int32) ([]ClaimNotificationBatchRow, error) {
-	rows, err := q.db.Query(ctx, claimNotificationBatch, limit)
+func (q *Queries) ClaimNotificationBatch(ctx context.Context, arg ClaimNotificationBatchParams) ([]ClaimNotificationBatchRow, error) {
+	rows, err := q.db.Query(ctx, claimNotificationBatch,
+		arg.ClaimID,
+		arg.LeaseSeconds,
+		arg.TimeoutSeconds,
+		arg.BatchLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -55,6 +72,7 @@ func (q *Queries) ClaimNotificationBatch(ctx context.Context, limit int32) ([]Cl
 			&i.SubjectType,
 			&i.SubjectID,
 			&i.Attempts,
+			&i.WaitSeconds,
 		); err != nil {
 			return nil, err
 		}
@@ -66,17 +84,27 @@ func (q *Queries) ClaimNotificationBatch(ctx context.Context, limit int32) ([]Cl
 	return items, nil
 }
 
-const completeNotificationJob = `-- name: CompleteNotificationJob :exec
+const completeNotificationJob = `-- name: CompleteNotificationJob :one
 UPDATE outbox
 SET status     = 'done',
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
 WHERE id = $1
-  AND status = 'processing'
+  AND type = 'asset_notification' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $2::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
-func (q *Queries) CompleteNotificationJob(ctx context.Context, id uuid.UUID) error {
-	_, err := q.db.Exec(ctx, completeNotificationJob, id)
-	return err
+type CompleteNotificationJobParams struct {
+	ID      uuid.UUID
+	ClaimID uuid.UUID
+}
+
+func (q *Queries) CompleteNotificationJob(ctx context.Context, arg CompleteNotificationJobParams) (string, error) {
+	row := q.db.QueryRow(ctx, completeNotificationJob, arg.ID, arg.ClaimID)
+	var status string
+	err := row.Scan(&status)
+	return status, err
 }
 
 const enqueueMissingArticleNotifications = `-- name: EnqueueMissingArticleNotifications :execrows
@@ -141,77 +169,103 @@ func (q *Queries) EnqueueMissingCalendarEventNotifications(ctx context.Context, 
 	return result.RowsAffected(), nil
 }
 
-const failNotificationJob = `-- name: FailNotificationJob :exec
+const failNotificationJob = `-- name: FailNotificationJob :one
 UPDATE outbox
-SET status = CASE
-                 WHEN attempts >= $2 THEN 'failed'
+SET deferred = false, status = CASE
+                 WHEN attempts >= $1 THEN 'failed'
                  ELSE 'pending'
     END,
     available_at = CASE
-                       WHEN attempts >= $2 THEN available_at
+                       WHEN attempts >= $1 THEN available_at
                        ELSE now() + make_interval(secs => LEAST(30 * power(2, attempts - 1), 3600))
         END,
-    last_error   = $3,
+    last_error   = $2,
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at   = now()
-WHERE id = $1
-  AND status = 'processing'
+WHERE id = $3
+  AND type = 'asset_notification' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $4::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
 type FailNotificationJobParams struct {
-	ID        uuid.UUID
-	Attempts  int32
-	LastError *string
+	MaxAttempts int32
+	LastError   *string
+	ID          uuid.UUID
+	ClaimID     uuid.UUID
 }
 
-func (q *Queries) FailNotificationJob(ctx context.Context, arg FailNotificationJobParams) error {
-	_, err := q.db.Exec(ctx, failNotificationJob, arg.ID, arg.Attempts, arg.LastError)
-	return err
+func (q *Queries) FailNotificationJob(ctx context.Context, arg FailNotificationJobParams) (string, error) {
+	row := q.db.QueryRow(ctx, failNotificationJob,
+		arg.MaxAttempts,
+		arg.LastError,
+		arg.ID,
+		arg.ClaimID,
+	)
+	var status string
+	err := row.Scan(&status)
+	return status, err
 }
 
-const failNotificationJobPermanently = `-- name: FailNotificationJobPermanently :exec
+const failNotificationJobPermanently = `-- name: FailNotificationJobPermanently :one
 UPDATE outbox
 SET status     = 'failed',
-    last_error = $2,
+    last_error = $1,
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
-WHERE id = $1
-  AND status = 'processing'
+WHERE id = $2
+  AND type = 'asset_notification' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $3::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
 type FailNotificationJobPermanentlyParams struct {
-	ID        uuid.UUID
 	LastError *string
+	ID        uuid.UUID
+	ClaimID   uuid.UUID
 }
 
-func (q *Queries) FailNotificationJobPermanently(ctx context.Context, arg FailNotificationJobPermanentlyParams) error {
-	_, err := q.db.Exec(ctx, failNotificationJobPermanently, arg.ID, arg.LastError)
-	return err
+func (q *Queries) FailNotificationJobPermanently(ctx context.Context, arg FailNotificationJobPermanentlyParams) (string, error) {
+	row := q.db.QueryRow(ctx, failNotificationJobPermanently, arg.LastError, arg.ID, arg.ClaimID)
+	var status string
+	err := row.Scan(&status)
+	return status, err
 }
 
-const fanOutArticleNotifications = `-- name: FanOutArticleNotifications :execrows
+const fanOutArticleNotifications = `-- name: FanOutArticleNotifications :one
 
 WITH affected AS (
-    SELECT id
-    FROM entity_pairs
-    WHERE base_entity_id IN (SELECT entity_id FROM article_entities WHERE article_id = $1)
-       OR quote_entity_id IN (SELECT entity_id FROM article_entities WHERE article_id = $1)
+    SELECT pair.id
+    FROM entity_pairs AS pair
+    WHERE pair.base_entity_id IN (SELECT link.entity_id FROM article_entities AS link WHERE link.article_id = $1::uuid)
+       OR pair.quote_entity_id IN (SELECT link.entity_id FROM article_entities AS link WHERE link.article_id = $1::uuid)
+),
+recipients AS (
+    SELECT alert.user_id, alert.type, alert.entity_pair_id, alert.channel
+    FROM user_alerts AS alert
+    JOIN user_notification_channels AS configured
+      ON configured.user_id = alert.user_id
+     AND configured.channel = alert.channel
+    WHERE alert.type = 'new_article'
+      AND alert.channel IN ('in-app', 'discord', 'slack')
+      AND alert.entity_pair_id IN (SELECT id FROM affected)
+),
+inserted AS (
+    INSERT INTO notifications (id, user_id, type, entity_pair_id, subject_type, subject_id, channel, title)
+    SELECT gen_random_uuid(),
+           alert.user_id,
+           alert.type,
+           alert.entity_pair_id,
+           'article',
+           $1::uuid,
+           alert.channel,
+           $2::text
+    FROM recipients AS alert
+    ON CONFLICT (user_id, type, entity_pair_id, subject_type, subject_id, channel) DO NOTHING
+    RETURNING 1
 )
-INSERT INTO notifications (id, user_id, type, entity_pair_id, subject_type, subject_id, channel, title)
-SELECT gen_random_uuid(),
-       alert.user_id,
-       alert.type,
-       alert.entity_pair_id,
-       'article',
-       $1,
-       alert.channel,
-       $2
-FROM user_alerts AS alert
-JOIN user_notification_channels AS configured
-  ON configured.user_id = alert.user_id
- AND configured.channel = alert.channel
-WHERE alert.type = 'new_article'
-  AND alert.channel IN ('in-app', 'discord', 'slack')
-  AND alert.entity_pair_id IN (SELECT id FROM affected)
-ON CONFLICT DO NOTHING
+SELECT (SELECT count(*) FROM inserted) AS created,
+       (SELECT count(*) FROM recipients) AS eligible
 `
 
 type FanOutArticleNotificationsParams struct {
@@ -219,39 +273,52 @@ type FanOutArticleNotificationsParams struct {
 	Title     string
 }
 
-// Fan-out targets alert opt-ins whose channel is enabled.
-func (q *Queries) FanOutArticleNotifications(ctx context.Context, arg FanOutArticleNotificationsParams) (int64, error) {
-	result, err := q.db.Exec(ctx, fanOutArticleNotifications, arg.SubjectID, arg.Title)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+type FanOutArticleNotificationsRow struct {
+	Created  int64
+	Eligible int64
 }
 
-const fanOutCalendarEventNotifications = `-- name: FanOutCalendarEventNotifications :execrows
+// Fan-out targets alert opt-ins whose channel is enabled.
+func (q *Queries) FanOutArticleNotifications(ctx context.Context, arg FanOutArticleNotificationsParams) (FanOutArticleNotificationsRow, error) {
+	row := q.db.QueryRow(ctx, fanOutArticleNotifications, arg.SubjectID, arg.Title)
+	var i FanOutArticleNotificationsRow
+	err := row.Scan(&i.Created, &i.Eligible)
+	return i, err
+}
+
+const fanOutCalendarEventNotifications = `-- name: FanOutCalendarEventNotifications :one
 WITH affected AS (
-    SELECT id
-    FROM entity_pairs
-    WHERE base_entity_id IN (SELECT entity_id FROM calendar_event_entities WHERE calendar_event_id = $1)
-       OR quote_entity_id IN (SELECT entity_id FROM calendar_event_entities WHERE calendar_event_id = $1)
+    SELECT pair.id
+    FROM entity_pairs AS pair
+    WHERE pair.base_entity_id IN (SELECT link.entity_id FROM calendar_event_entities AS link WHERE link.calendar_event_id = $1::uuid)
+       OR pair.quote_entity_id IN (SELECT link.entity_id FROM calendar_event_entities AS link WHERE link.calendar_event_id = $1::uuid)
+),
+recipients AS (
+    SELECT alert.user_id, alert.type, alert.entity_pair_id, alert.channel
+    FROM user_alerts AS alert
+    JOIN user_notification_channels AS configured
+      ON configured.user_id = alert.user_id
+     AND configured.channel = alert.channel
+    WHERE alert.type = 'new_calendar_event'
+      AND alert.channel IN ('in-app', 'discord', 'slack')
+      AND alert.entity_pair_id IN (SELECT id FROM affected)
+),
+inserted AS (
+    INSERT INTO notifications (id, user_id, type, entity_pair_id, subject_type, subject_id, channel, title)
+    SELECT gen_random_uuid(),
+           alert.user_id,
+           alert.type,
+           alert.entity_pair_id,
+           'calendar_event',
+           $1::uuid,
+           alert.channel,
+           $2::text
+    FROM recipients AS alert
+    ON CONFLICT (user_id, type, entity_pair_id, subject_type, subject_id, channel) DO NOTHING
+    RETURNING 1
 )
-INSERT INTO notifications (id, user_id, type, entity_pair_id, subject_type, subject_id, channel, title)
-SELECT gen_random_uuid(),
-       alert.user_id,
-       alert.type,
-       alert.entity_pair_id,
-       'calendar_event',
-       $1,
-       alert.channel,
-       $2
-FROM user_alerts AS alert
-JOIN user_notification_channels AS configured
-  ON configured.user_id = alert.user_id
- AND configured.channel = alert.channel
-WHERE alert.type = 'new_calendar_event'
-  AND alert.channel IN ('in-app', 'discord', 'slack')
-  AND alert.entity_pair_id IN (SELECT id FROM affected)
-ON CONFLICT DO NOTHING
+SELECT (SELECT count(*) FROM inserted) AS created,
+       (SELECT count(*) FROM recipients) AS eligible
 `
 
 type FanOutCalendarEventNotificationsParams struct {
@@ -259,12 +326,16 @@ type FanOutCalendarEventNotificationsParams struct {
 	Title     string
 }
 
-func (q *Queries) FanOutCalendarEventNotifications(ctx context.Context, arg FanOutCalendarEventNotificationsParams) (int64, error) {
-	result, err := q.db.Exec(ctx, fanOutCalendarEventNotifications, arg.SubjectID, arg.Title)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+type FanOutCalendarEventNotificationsRow struct {
+	Created  int64
+	Eligible int64
+}
+
+func (q *Queries) FanOutCalendarEventNotifications(ctx context.Context, arg FanOutCalendarEventNotificationsParams) (FanOutCalendarEventNotificationsRow, error) {
+	row := q.db.QueryRow(ctx, fanOutCalendarEventNotifications, arg.SubjectID, arg.Title)
+	var i FanOutCalendarEventNotificationsRow
+	err := row.Scan(&i.Created, &i.Eligible)
+	return i, err
 }
 
 const getNotificationSubjectForArticle = `-- name: GetNotificationSubjectForArticle :one
@@ -304,18 +375,64 @@ func (q *Queries) GetNotificationSubjectForCalendarEvent(ctx context.Context, id
 	return i, err
 }
 
+const heartbeatNotificationClaim = `-- name: HeartbeatNotificationClaim :execrows
+UPDATE outbox
+SET lease_until = clock_timestamp() + make_interval(secs => $1::double precision)
+WHERE type = 'asset_notification'
+  AND status = 'processing'
+  AND id = $2 AND attempt_id = $3::uuid
+  AND outbox_claim_current(attempt_id, $3::uuid, lease_until, execution_deadline)
+`
+
+type HeartbeatNotificationClaimParams struct {
+	LeaseSeconds float64
+	ID           uuid.UUID
+	ClaimID      uuid.UUID
+}
+
+func (q *Queries) HeartbeatNotificationClaim(ctx context.Context, arg HeartbeatNotificationClaimParams) (int64, error) {
+	result, err := q.db.Exec(ctx, heartbeatNotificationClaim, arg.LeaseSeconds, arg.ID, arg.ClaimID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const lockNotificationClaim = `-- name: LockNotificationClaim :one
+SELECT id
+FROM outbox
+WHERE id = $1
+  AND type = 'asset_notification' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $2::uuid, lease_until, execution_deadline)
+FOR UPDATE
+`
+
+type LockNotificationClaimParams struct {
+	ID      uuid.UUID
+	ClaimID uuid.UUID
+}
+
+func (q *Queries) LockNotificationClaim(ctx context.Context, arg LockNotificationClaimParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, lockNotificationClaim, arg.ID, arg.ClaimID)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const reclaimStaleNotificationJobs = `-- name: ReclaimStaleNotificationJobs :execrows
 UPDATE outbox
-SET status     = 'pending',
+SET status = 'pending',
     available_at = now(),
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
 WHERE type = 'asset_notification'
   AND status = 'processing'
-  AND updated_at < now() - interval '10 minutes'
+  AND ((attempt_id IS NULL AND updated_at < now() - interval '10 minutes')
+       OR LEAST(lease_until, execution_deadline) + make_interval(secs => $1::double precision) <= clock_timestamp())
 `
 
-func (q *Queries) ReclaimStaleNotificationJobs(ctx context.Context) (int64, error) {
-	result, err := q.db.Exec(ctx, reclaimStaleNotificationJobs)
+func (q *Queries) ReclaimStaleNotificationJobs(ctx context.Context, graceSeconds float64) (int64, error) {
+	result, err := q.db.Exec(ctx, reclaimStaleNotificationJobs, graceSeconds)
 	if err != nil {
 		return 0, err
 	}

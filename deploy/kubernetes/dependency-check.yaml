@@ -28,6 +28,7 @@ spec:
           response="$(printf 'PING\r\n' | nc -w 3 redis 6379)"
           printf '%s' "$response" | grep -q '^+PONG'
           echo 'Redis PING succeeded through Kubernetes Service'
+          nc -w 3 ahnlich-ai 1370 < /dev/null > /dev/null
           nc -w 3 ahnlich-db 1369 < /dev/null > /dev/null
           echo 'Ahnlich TCP connection succeeded through Kubernetes Service'
           for signal in traces metrics logs; do

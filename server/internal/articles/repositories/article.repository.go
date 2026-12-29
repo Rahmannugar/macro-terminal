@@ -11,6 +11,7 @@ import (
 	"github.com/Rahmannugar/macro-terminal/server/internal/common/paging"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/cache"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -45,6 +46,29 @@ func (repository *ArticleRepository) PersistArticles(
 		return stats, fmt.Errorf("begin persist transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	var refresh func(context.Context)
+	stats, err = repository.PersistArticlesInTx(ctx, tx, entries, func(refreshCache func(context.Context)) { refresh = refreshCache })
+	if err != nil {
+		return stats, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return stats, fmt.Errorf("commit persist transaction: %w", err)
+	}
+	if refresh != nil {
+		refresh(ctx)
+	}
+	return stats, nil
+}
+
+func (repository *ArticleRepository) PersistArticlesInTx(
+	ctx context.Context, tx pgx.Tx, entries []models.PersistEntry, afterCommit func(func(context.Context)),
+) (models.PersistStats, error) {
+	stats := models.PersistStats{}
+	if len(entries) == 0 {
+		return stats, nil
+	}
+
 	queries := repository.queries.WithTx(tx)
 
 	storedIDs := make([]uuid.UUID, 0, len(entries))
@@ -90,10 +114,9 @@ func (repository *ArticleRepository) PersistArticles(
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return stats, fmt.Errorf("commit persist transaction: %w", err)
-	}
-	repository.populateCache(ctx, storedIDs)
+	afterCommit(func(ctx context.Context) {
+		repository.populateCache(ctx, storedIDs)
+	})
 	return stats, nil
 }
 

@@ -30,6 +30,7 @@ type fakeRepository struct {
 	articles     map[uuid.UUID]models.Article
 	articleErr   error
 	stored       bool
+	existing     bool
 	storedResult json.RawMessage
 	storedModel  string
 	storedCalls  int
@@ -47,23 +48,25 @@ func (repository *fakeRepository) ReclaimStaleEnrichmentJobs(context.Context) (i
 	return 0, nil
 }
 
-func (repository *fakeRepository) ClaimBatch(context.Context, int32) ([]models.ClaimedJob, error) {
+func (repository *fakeRepository) ClaimBatch(context.Context, int32, time.Duration) ([]models.ClaimedJob, error) {
 	repository.claimCalls++
-	return repository.claimed, nil
+	claimed := repository.claimed
+	repository.claimed = nil
+	return claimed, nil
 }
 
-func (repository *fakeRepository) Complete(_ context.Context, id uuid.UUID) error {
-	repository.completed = append(repository.completed, id)
+func (repository *fakeRepository) Complete(_ context.Context, work models.ClaimedJob) error {
+	repository.completed = append(repository.completed, work.ID)
 	return nil
 }
 
-func (repository *fakeRepository) Fail(_ context.Context, id uuid.UUID, maxAttempts int32, cause string) error {
-	repository.failures = append(repository.failures, failureRecord{id: id, maxAttempts: maxAttempts, cause: cause})
+func (repository *fakeRepository) Fail(_ context.Context, work models.ClaimedJob, maxAttempts int32, cause string) error {
+	repository.failures = append(repository.failures, failureRecord{id: work.ID, maxAttempts: maxAttempts, cause: cause})
 	return nil
 }
 
-func (repository *fakeRepository) FailPermanently(_ context.Context, id uuid.UUID, cause string) error {
-	repository.permanents = append(repository.permanents, failureRecord{id: id, cause: cause})
+func (repository *fakeRepository) FailPermanently(_ context.Context, work models.ClaimedJob, cause string) error {
+	repository.permanents = append(repository.permanents, failureRecord{id: work.ID, cause: cause})
 	return nil
 }
 
@@ -78,13 +81,20 @@ func (repository *fakeRepository) Article(_ context.Context, id uuid.UUID) (mode
 	return article, nil
 }
 
-func (repository *fakeRepository) StoreEnrichment(
+func (repository *fakeRepository) Heartbeat(context.Context, uuid.UUID) error { return nil }
+
+func (repository *fakeRepository) ArticleEnrichment(context.Context, uuid.UUID) (models.StoredEnrichment, bool, error) {
+	return models.StoredEnrichment{}, repository.existing, nil
+}
+
+func (repository *fakeRepository) CommitEnrichment(
 	_ context.Context,
-	articleID uuid.UUID,
+	work models.ClaimedJob,
 	model string,
 	result json.RawMessage,
 ) (bool, error) {
 	repository.storedCalls++
+	repository.completed = append(repository.completed, work.ID)
 	repository.storedResult = result
 	repository.storedModel = model
 	return repository.stored, nil
@@ -288,15 +298,19 @@ func TestCycleCompletesWhenEnrichmentAlreadyStored(t *testing.T) {
 		articles: map[uuid.UUID]models.Article{
 			articleID: {ID: articleID, Title: "title", Content: "content"},
 		},
-		stored: false,
+		existing: true,
 	}
 
-	if err := newTestJob(repository, &fakeEnricher{result: ai.Enrichment{}}).cycle(t.Context()); err != nil {
+	enricher := &fakeEnricher{}
+	if err := newTestJob(repository, enricher).cycle(t.Context()); err != nil {
 		t.Fatalf("cycle: %v", err)
 	}
 
 	if len(repository.completed) != 1 || repository.completed[0] != workID {
 		t.Errorf("completed = %v, want the claimed row marked done", repository.completed)
+	}
+	if enricher.calls != 0 || repository.storedCalls != 0 {
+		t.Fatal("recovery replayed an existing result")
 	}
 	if len(repository.failures) != 0 {
 		t.Errorf("failures = %v, want none", repository.failures)
@@ -346,7 +360,7 @@ func TestWakeNeverBlocksWhenACycleIsAlreadyPending(t *testing.T) {
 	}
 }
 
-func (repository *fakeRepository) Defer(_ context.Context, id uuid.UUID, _ time.Duration, cause string) error {
-	repository.deferred = append(repository.deferred, failureRecord{id: id, cause: cause})
+func (repository *fakeRepository) Defer(_ context.Context, work models.ClaimedJob, _ time.Duration, cause string) error {
+	repository.deferred = append(repository.deferred, failureRecord{id: work.ID, cause: cause})
 	return nil
 }

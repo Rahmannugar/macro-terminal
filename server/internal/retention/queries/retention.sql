@@ -5,7 +5,7 @@
 SELECT id
 FROM articles
 WHERE published_at < $1
-ORDER BY published_at
+ORDER BY published_at, id
 LIMIT $2;
 
 -- name: DeleteWebhookDeliveriesForArticleNotifications :exec
@@ -62,12 +62,22 @@ WHERE id = ANY(sqlc.arg(ids)::uuid[]);
 -- name: PurgeDoneOutboxRows :execrows
 DELETE FROM outbox
 WHERE status = 'done'
-  AND updated_at < $1;
+  AND updated_at < $1
+  AND (type <> 'webhook_delivery' OR NOT EXISTS (
+      SELECT 1 FROM notifications
+      WHERE notifications.id = CASE WHEN pg_input_is_valid(outbox.payload->>'notification_id', 'uuid')
+           THEN (outbox.payload->>'notification_id')::uuid END
+  ));
 
 -- name: PurgeFailedOutboxRows :execrows
 DELETE FROM outbox
 WHERE status = 'failed'
-  AND updated_at < $1;
+  AND updated_at < $1
+  AND (type <> 'webhook_delivery' OR NOT EXISTS (
+      SELECT 1 FROM notifications
+      WHERE notifications.id = CASE WHEN pg_input_is_valid(outbox.payload->>'notification_id', 'uuid')
+           THEN (outbox.payload->>'notification_id')::uuid END
+  ));
 
 -- name: PurgeReadNotifications :execrows
 DELETE FROM notifications

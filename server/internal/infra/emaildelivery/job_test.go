@@ -35,7 +35,6 @@ type fakeRepository struct {
 	terminal      []terminalCall
 	noted         []noteCall
 	delivered     []deliverCall
-	markRows      int64
 }
 
 type failCall struct {
@@ -65,20 +64,24 @@ func (repository *fakeRepository) ReclaimStaleJobs(context.Context) (int64, erro
 	return repository.reclaimed, repository.reclaimErr
 }
 
-func (repository *fakeRepository) ClaimBatch(context.Context, int32) ([]models.ClaimedJob, error) {
-	return repository.claimed, repository.claimErr
+func (repository *fakeRepository) ClaimBatch(_ context.Context, _ int32, _ time.Duration) ([]models.ClaimedJob, error) {
+	claimed := repository.claimed
+	repository.claimed = nil
+	return claimed, repository.claimErr
 }
 
-func (repository *fakeRepository) Complete(_ context.Context, id uuid.UUID) error {
+func (*fakeRepository) Heartbeat(context.Context, models.ClaimedJob) error { return nil }
+
+func (repository *fakeRepository) Complete(_ context.Context, work models.ClaimedJob) error {
 	repository.mu.Lock()
 	defer repository.mu.Unlock()
-	repository.completed = append(repository.completed, id)
+	repository.completed = append(repository.completed, work.ID)
 	return nil
 }
 
 func (repository *fakeRepository) Fail(
 	_ context.Context,
-	id uuid.UUID,
+	work models.ClaimedJob,
 	maxAttempts int32,
 	cause string,
 	retryAfterSeconds float64,
@@ -86,15 +89,17 @@ func (repository *fakeRepository) Fail(
 	repository.mu.Lock()
 	defer repository.mu.Unlock()
 	repository.failParams = append(repository.failParams, failCall{
-		ID: id, MaxAttempts: maxAttempts, Cause: cause, RetryAfterSeconds: retryAfterSeconds,
+		ID: work.ID, MaxAttempts: maxAttempts, Cause: cause, RetryAfterSeconds: retryAfterSeconds,
 	})
+	repository.noted = append(repository.noted, noteCall{ID: work.DeliveryID, Cause: cause})
 	return nil
 }
 
-func (repository *fakeRepository) FailPermanently(_ context.Context, id uuid.UUID, cause string) error {
+func (repository *fakeRepository) FailPermanently(_ context.Context, work models.ClaimedJob, status, cause string) error {
 	repository.mu.Lock()
 	defer repository.mu.Unlock()
-	repository.permanentFail = append(repository.permanentFail, failCall{ID: id, Cause: cause})
+	repository.permanentFail = append(repository.permanentFail, failCall{ID: work.ID, Cause: cause})
+	repository.terminal = append(repository.terminal, terminalCall{ID: work.DeliveryID, Status: status, Cause: cause})
 	return nil
 }
 
@@ -105,27 +110,11 @@ func (repository *fakeRepository) Delivery(context.Context, uuid.UUID) (models.D
 	return repository.delivery, nil
 }
 
-func (repository *fakeRepository) MarkDelivered(_ context.Context, id uuid.UUID, providerID string) (int64, error) {
+func (repository *fakeRepository) CommitDelivered(_ context.Context, work models.ClaimedJob, providerID string) error {
 	repository.mu.Lock()
 	defer repository.mu.Unlock()
-	repository.delivered = append(repository.delivered, deliverCall{ID: id, ProviderID: providerID})
-	if repository.markRows >= 0 {
-		return repository.markRows, nil
-	}
-	return 1, nil
-}
-
-func (repository *fakeRepository) MarkTerminal(_ context.Context, id uuid.UUID, status string, cause string) (int64, error) {
-	repository.mu.Lock()
-	defer repository.mu.Unlock()
-	repository.terminal = append(repository.terminal, terminalCall{ID: id, Status: status, Cause: cause})
-	return 1, nil
-}
-
-func (repository *fakeRepository) NoteError(_ context.Context, id uuid.UUID, cause string) error {
-	repository.mu.Lock()
-	defer repository.mu.Unlock()
-	repository.noted = append(repository.noted, noteCall{ID: id, Cause: cause})
+	repository.delivered = append(repository.delivered, deliverCall{ID: work.DeliveryID, ProviderID: providerID})
+	repository.completed = append(repository.completed, work.ID)
 	return nil
 }
 
@@ -191,7 +180,7 @@ func TestCycleDeliversQueuedEmail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("queue: %v", err)
 	}
-	repository := &fakeRepository{markRows: 1}
+	repository := &fakeRepository{}
 	repository.delivery = pendingDelivery(t, queue)
 	repository.claimed = []models.ClaimedJob{{
 		ID: uuid.New(), DeliveryID: repository.delivery.ID, Attempts: 1,
@@ -267,7 +256,7 @@ func TestCycleBacksOffRetryableFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("queue: %v", err)
 	}
-	repository := &fakeRepository{markRows: 1}
+	repository := &fakeRepository{}
 	repository.delivery = pendingDelivery(t, queue)
 	repository.claimed = []models.ClaimedJob{{
 		ID: uuid.New(), DeliveryID: repository.delivery.ID, Attempts: 2,
@@ -308,7 +297,7 @@ func TestCycleFailsPermanentProviderRejection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("queue: %v", err)
 	}
-	repository := &fakeRepository{markRows: 1}
+	repository := &fakeRepository{}
 	repository.delivery = pendingDelivery(t, queue)
 	repository.claimed = []models.ClaimedJob{{
 		ID: uuid.New(), DeliveryID: repository.delivery.ID, Attempts: 1,
@@ -333,7 +322,7 @@ func TestCycleFailsPermanentProviderRejection(t *testing.T) {
 }
 
 func TestCycleClosesOutboxBehindFinalizedDelivery(t *testing.T) {
-	repository := &fakeRepository{markRows: 1}
+	repository := &fakeRepository{}
 	repository.delivery = models.Delivery{ID: uuid.New(), Status: "delivered", ExpiresAt: time.Now().UTC().Add(time.Minute)}
 	repository.claimed = []models.ClaimedJob{{
 		ID: uuid.New(), DeliveryID: repository.delivery.ID, Attempts: 2,

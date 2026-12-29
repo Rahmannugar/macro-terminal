@@ -25,13 +25,29 @@ type fakeBackfillStore struct {
 	recorded []marketmodels.TimeWindow
 }
 
-func (store *fakeBackfillStore) UpsertCandles(
-	_ context.Context,
-	candles []marketmodels.PersistCandle,
+func (store *fakeBackfillStore) ClaimBackfillWindow(context.Context, marketmodels.BackfillClaim, time.Duration) (bool, error) {
+	return true, nil
+}
+
+func (store *fakeBackfillStore) RecoverBackfillWindow(context.Context, marketmodels.BackfillClaim, time.Duration) (marketmodels.TimeWindow, bool, error) {
+	return marketmodels.TimeWindow{}, false, nil
+}
+
+func (store *fakeBackfillStore) RenewBackfillWindow(context.Context, marketmodels.BackfillClaim) error {
+	return nil
+}
+
+func (store *fakeBackfillStore) CompleteBackfillWindow(
+	_ context.Context, _ marketmodels.BackfillClaim, candles []marketmodels.PersistCandle, emptyWindow *marketmodels.TimeWindow,
 ) (int64, error) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	store.upserted = append(store.upserted, append([]marketmodels.PersistCandle(nil), candles...))
+	if len(candles) > 0 {
+		store.upserted = append(store.upserted, append([]marketmodels.PersistCandle(nil), candles...))
+	}
+	if emptyWindow != nil {
+		store.recorded = append(store.recorded, *emptyWindow)
+	}
 	return int64(len(candles)), nil
 }
 
@@ -54,18 +70,6 @@ func (store *fakeBackfillStore) BackfillChecks(
 	time.Time,
 ) ([]marketmodels.TimeWindow, error) {
 	return store.checks, nil
-}
-
-func (store *fakeBackfillStore) RecordBackfillCheck(
-	_ context.Context,
-	_ uuid.UUID,
-	_ string,
-	window marketmodels.TimeWindow,
-) error {
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	store.recorded = append(store.recorded, window)
-	return nil
 }
 
 type fakeWindowFetcher struct {
@@ -133,7 +137,8 @@ func backfillJobFixture(
 		store,
 		fetcher,
 		2,
-		1,
+		2,
+		2*time.Minute,
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
 	)
 	job.now = func() time.Time { return now }

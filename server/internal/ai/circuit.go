@@ -43,7 +43,7 @@ func providerCircuitScope(request *http.Request) string {
 
 func (transport *providerCircuitTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	policy := circuitbreaker.DefaultPolicy()
-	policy.ProbeLease = batchEmbeddingTimeout + 5*time.Second
+	policy.ProbeLease = batchTimeout + 5*time.Second
 	permit, err := transport.circuit.Acquire(request.Context(), providerCircuitScope(request), policy)
 	if err != nil {
 		if request.Body != nil {
@@ -80,7 +80,7 @@ func (transport *providerCircuitTransport) RoundTrip(request *http.Request) (*ht
 		}
 		failure := quotaFailure(429, errorMessage(prefix), time.Now())
 		deferred, _ := ProviderDeferral(failure)
-		outcome = circuitbreaker.Outcome{Failed: true, Immediate: true, Pause: max(deferred.Delay, embeddingRetryAfter(response.Header.Get("Retry-After"), prefix)), Reason: deferred.Reason}
+		outcome = circuitbreaker.Outcome{Failed: true, Immediate: true, Pause: max(deferred.Delay, providerRetryAfter(response.Header.Get("Retry-After"), prefix)), Reason: deferred.Reason}
 	} else if response.StatusCode >= 500 || response.StatusCode == 408 {
 		outcome = circuitbreaker.Outcome{Failed: true, Reason: "provider_unavailable"}
 	} else if response.StatusCode >= 200 && response.StatusCode < 400 {

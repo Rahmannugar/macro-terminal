@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Rahmannugar/macro-terminal/server/internal/common/paging"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
 	"github.com/Rahmannugar/macro-terminal/server/internal/sources/models"
 	sourcedb "github.com/Rahmannugar/macro-terminal/server/internal/sources/repositories/generated"
 	"github.com/google/uuid"
@@ -16,11 +17,12 @@ import (
 )
 
 type SourceRepository struct {
+	pool    *pgxpool.Pool
 	queries *sourcedb.Queries
 }
 
 func NewSourceRepository(pool *pgxpool.Pool) *SourceRepository {
-	return &SourceRepository{queries: sourcedb.New(pool)}
+	return &SourceRepository{pool: pool, queries: sourcedb.New(pool)}
 }
 
 func (repository *SourceRepository) ListSources(ctx context.Context) ([]models.Source, error) {
@@ -120,19 +122,73 @@ func (repository *SourceRepository) ListSourceConfigurationsWithSource(
 	return configurations, nil
 }
 
-func (repository *SourceRepository) MarkSourceConfigurationsRun(
-	ctx context.Context,
-	ids []uuid.UUID,
-	runAt time.Time,
-) error {
-	err := repository.queries.MarkSourceConfigurationsRun(ctx, sourcedb.MarkSourceConfigurationsRunParams{
-		RunAt: pgtype.Timestamptz{Time: runAt, Valid: true},
-		Ids:   ids,
+func (repository *SourceRepository) ClaimSourceRun(
+	ctx context.Context, id, attempt uuid.UUID, started, dueBefore time.Time, timeout time.Duration,
+) (claimed bool, reclaimed bool, err error) {
+	reclaimed, err = repository.queries.ClaimSourceRun(ctx, sourcedb.ClaimSourceRunParams{
+		ConfigurationID:  id,
+		AttemptID:        attempt,
+		StartedAt:        pgtype.Timestamptz{Time: started, Valid: true},
+		DueBefore:        pgtype.Timestamptz{Time: dueBefore, Valid: true},
+		ExecutionTimeout: sourceRunInterval(timeout),
+		LeaseDuration:    sourceRunInterval(joblease.LeaseDuration),
+		GracePeriod:      sourceRunInterval(joblease.RecoveryGrace),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, fmt.Errorf("claim source run: %w", err)
+	}
+	return true, reclaimed, nil
+}
+
+func (repository *SourceRepository) RenewSourceRun(ctx context.Context, id, attempt uuid.UUID) error {
+	rows, err := repository.queries.RenewSourceRun(ctx, sourcedb.RenewSourceRunParams{
+		ConfigurationID: id,
+		AttemptID:       attempt,
+		LeaseDuration:   sourceRunInterval(joblease.LeaseDuration),
 	})
 	if err != nil {
-		return fmt.Errorf("mark source configurations run: %w", err)
+		return fmt.Errorf("renew source run: %w", err)
+	}
+	if rows == 0 {
+		return joblease.ErrLost
 	}
 	return nil
+}
+
+func (repository *SourceRepository) FinishSourceRun(
+	ctx context.Context, id, attempt uuid.UUID, persist func(context.Context, pgx.Tx) error,
+) error {
+	tx, err := repository.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin source run completion: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if persist != nil {
+		if err := persist(ctx, tx); err != nil {
+			return err
+		}
+	}
+	rows, err := repository.queries.WithTx(tx).FinishSourceRun(ctx, sourcedb.FinishSourceRunParams{
+		ConfigurationID: id,
+		AttemptID:       attempt,
+	})
+	if err != nil {
+		return fmt.Errorf("finish source run: %w", err)
+	}
+	if rows == 0 {
+		return joblease.ErrLost
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit source run: %w", err)
+	}
+	return nil
+}
+
+func sourceRunInterval(duration time.Duration) pgtype.Interval {
+	return pgtype.Interval{Microseconds: duration.Microseconds(), Valid: true}
 }
 
 func (repository *SourceRepository) SourceConfigurationByURL(

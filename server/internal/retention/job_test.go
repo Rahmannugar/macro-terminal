@@ -19,6 +19,7 @@ type fakeRepository struct {
 	donePurged   int64
 	failedPurged int64
 	notifsPurged int64
+	reclaimed    bool
 }
 
 func (repository *fakeRepository) ListExpiredArticleIDs(_ context.Context, _ time.Time, limit int32) ([]uuid.UUID, error) {
@@ -38,29 +39,42 @@ func (repository *fakeRepository) ListExpiredArticleIDs(_ context.Context, _ tim
 	return batch, nil
 }
 
-func (repository *fakeRepository) DeleteArticles(_ context.Context, ids []uuid.UUID) error {
+func (repository *fakeRepository) ClaimRetentionStep(
+	_ context.Context, kind Kind, _, cutoff, _ time.Time, _ bool, _ time.Duration,
+) (Claim, bool, error) {
+	return Claim{Kind: kind, Cutoff: cutoff, Reclaimed: repository.reclaimed}, true, nil
+}
+
+func (*fakeRepository) RenewRetentionStep(context.Context, Claim) error { return nil }
+
+func (repository *fakeRepository) CompleteRetentionStep(_ context.Context, claim Claim, ids []uuid.UUID) (int64, error) {
 	if repository.deleteErr != nil {
-		return repository.deleteErr
+		return 0, repository.deleteErr
 	}
-	repository.deleted = append(repository.deleted, ids)
-	return nil
-}
-
-func (repository *fakeRepository) PurgeDoneOutboxRows(context.Context, time.Time) (int64, error) {
-	return repository.donePurged, nil
-}
-
-func (repository *fakeRepository) PurgeFailedOutboxRows(context.Context, time.Time) (int64, error) {
-	return repository.failedPurged, nil
-}
-
-func (repository *fakeRepository) PurgeReadNotifications(context.Context, time.Time) (int64, error) {
-	return repository.notifsPurged, nil
+	switch claim.Kind {
+	case DoneOutbox:
+		return repository.donePurged, nil
+	case FailedOutbox:
+		return repository.failedPurged, nil
+	case ReadNotifications:
+		return repository.notifsPurged, nil
+	}
+	if len(ids) > 0 {
+		repository.deleted = append(repository.deleted, ids)
+	}
+	return int64(len(ids)), nil
 }
 
 type fakeVectors struct {
-	err     error
-	batches [][]uuid.UUID
+	err      error
+	batches  [][]uuid.UUID
+	existing []uuid.UUID
+	checks   int
+}
+
+func (vectors *fakeVectors) ExistingArticleVectors(context.Context, []uuid.UUID) ([]uuid.UUID, error) {
+	vectors.checks++
+	return vectors.existing, vectors.err
 }
 
 func (vectors *fakeVectors) DeleteArticles(_ context.Context, ids []uuid.UUID) error {
@@ -84,11 +98,12 @@ func TestExpireArticlesDeletesVectorsBeforeRows(t *testing.T) {
 		repository:  repository,
 		vectors:     vectors,
 		articleDays: 183,
+		timeout:     2 * time.Minute,
 		logger:      testLogger(),
 		now:         func() time.Time { return time.Date(2026, 10, 13, 0, 0, 0, 0, time.UTC) },
 	}
 
-	deleted := job.expireArticles(t.Context(), job.now().AddDate(0, 0, -job.articleDays))
+	deleted, _ := job.expireArticles(t.Context(), job.now(), true)
 
 	if deleted != 2 {
 		t.Errorf("deleted = %d, want 2", deleted)
@@ -108,11 +123,12 @@ func TestExpireArticlesStopsWhenVectorDeleteFails(t *testing.T) {
 		repository:  repository,
 		vectors:     vectors,
 		articleDays: 183,
+		timeout:     2 * time.Minute,
 		logger:      testLogger(),
 		now:         time.Now,
 	}
 
-	if deleted := job.expireArticles(t.Context(), job.now()); deleted != 0 {
+	if deleted, _ := job.expireArticles(t.Context(), job.now(), true); deleted != 0 {
 		t.Errorf("deleted = %d, want 0 when the vector delete fails", deleted)
 	}
 	if len(repository.deleted) != 0 {
@@ -126,11 +142,12 @@ func TestExpireArticlesContinuesWithoutVectors(t *testing.T) {
 		repository:  repository,
 		vectors:     nil,
 		articleDays: 183,
+		timeout:     2 * time.Minute,
 		logger:      testLogger(),
 		now:         time.Now,
 	}
 
-	if deleted := job.expireArticles(t.Context(), job.now()); deleted != 1 {
+	if deleted, _ := job.expireArticles(t.Context(), job.now(), true); deleted != 1 {
 		t.Errorf("deleted = %d, want 1", deleted)
 	}
 }
@@ -145,5 +162,20 @@ func TestRunSkipsWhenDisabled(t *testing.T) {
 
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Errorf("Run error = %v, want context.Canceled", err)
+	}
+}
+
+func TestExpireArticlesRechecksVectorsAfterReclaim(t *testing.T) {
+	gone, present := uuid.New(), uuid.New()
+	repository := &fakeRepository{expired: [][]uuid.UUID{{gone, present}}, reclaimed: true}
+	vectors := &fakeVectors{existing: []uuid.UUID{present}}
+	job := NewJob(repository, vectors, 183, 2*time.Minute, testLogger())
+
+	deleted, _ := job.expireArticles(t.Context(), time.Now(), false)
+	if deleted != 2 || vectors.checks != 1 {
+		t.Fatalf("deleted rows = %d, vector checks = %d", deleted, vectors.checks)
+	}
+	if len(vectors.batches) != 1 || len(vectors.batches[0]) != 1 || vectors.batches[0][0] != present {
+		t.Fatalf("vector deletes = %v, want only the vector that is present", vectors.batches)
 	}
 }

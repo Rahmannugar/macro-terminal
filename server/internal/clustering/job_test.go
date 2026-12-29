@@ -57,23 +57,28 @@ func (repository *fakeRepository) ReclaimStaleClusterJobs(context.Context) (int6
 	return 0, nil
 }
 
-func (repository *fakeRepository) ClaimBatch(context.Context, int32) ([]models.ClaimedJob, error) {
+func (repository *fakeRepository) ClaimBatch(_ context.Context, limit int32, _ time.Duration) ([]models.ClaimedJob, error) {
 	repository.claimCalls++
-	return repository.claimed, nil
+	count := min(len(repository.claimed), int(limit))
+	claimed := repository.claimed[:count]
+	repository.claimed = repository.claimed[count:]
+	return claimed, nil
 }
 
-func (repository *fakeRepository) Complete(_ context.Context, id uuid.UUID) error {
-	repository.completed = append(repository.completed, id)
+func (*fakeRepository) Heartbeat(context.Context, models.ClaimedJob) error { return nil }
+
+func (repository *fakeRepository) Complete(_ context.Context, work models.ClaimedJob) error {
+	repository.completed = append(repository.completed, work.ID)
 	return nil
 }
 
-func (repository *fakeRepository) Fail(_ context.Context, id uuid.UUID, maxAttempts int32, cause string) error {
-	repository.failures = append(repository.failures, failureRecord{id: id, maxAttempts: maxAttempts, cause: cause})
+func (repository *fakeRepository) Fail(_ context.Context, work models.ClaimedJob, maxAttempts int32, cause string) error {
+	repository.failures = append(repository.failures, failureRecord{id: work.ID, maxAttempts: maxAttempts, cause: cause})
 	return nil
 }
 
-func (repository *fakeRepository) FailPermanently(_ context.Context, id uuid.UUID, cause string) error {
-	repository.permanents = append(repository.permanents, failureRecord{id: id, cause: cause})
+func (repository *fakeRepository) FailPermanently(_ context.Context, work models.ClaimedJob, cause string) error {
+	repository.permanents = append(repository.permanents, failureRecord{id: work.ID, cause: cause})
 	return nil
 }
 
@@ -342,6 +347,9 @@ func TestCycleSkipsWorkThatNeedsNoCluster(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			singleWork(repository, selfID)
+			if name == "already clustered" {
+				repository.claimed[0].Attempts = maxAttempts + 1
+			}
 			searcher := &fakeSearcher{neighbors: []vector.Neighbor{{ID: uuid.New(), Score: 0.9}}}
 
 			if err := newTestJob(repository, searcher).cycle(t.Context()); err != nil {
@@ -364,6 +372,7 @@ func TestCycleFailsMissingArticlePermanentlyWithoutSearching(t *testing.T) {
 		articleErr: fmt.Errorf("article %s: %w", selfID, pgx.ErrNoRows),
 	}
 	singleWork(repository, selfID)
+	workID := repository.claimed[0].ID
 	searcher := &fakeSearcher{neighbors: []vector.Neighbor{{ID: uuid.New(), Score: 0.9}}}
 
 	if err := newTestJob(repository, searcher).cycle(t.Context()); err != nil {
@@ -373,7 +382,7 @@ func TestCycleFailsMissingArticlePermanentlyWithoutSearching(t *testing.T) {
 	if searcher.calls != 0 {
 		t.Errorf("searcher calls = %d, want 0", searcher.calls)
 	}
-	if len(repository.permanents) != 1 || repository.permanents[0].id != repository.claimed[0].ID {
+	if len(repository.permanents) != 1 || repository.permanents[0].id != workID {
 		t.Errorf("permanents = %v, want the claimed row failed permanently", repository.permanents)
 	}
 	if len(repository.failures) != 0 || len(repository.completed) != 0 {
@@ -388,6 +397,7 @@ func TestCycleSendsSearcherFailureBackWithBackoff(t *testing.T) {
 		articles: map[uuid.UUID]models.Article{selfID: {ID: selfID, PublishedAt: &anchor}},
 	}
 	singleWork(repository, selfID)
+	workID := repository.claimed[0].ID
 	searcher := &fakeSearcher{err: errors.New("searcher unavailable")}
 
 	if err := newTestJob(repository, searcher).cycle(t.Context()); err != nil {
@@ -398,7 +408,7 @@ func TestCycleSendsSearcherFailureBackWithBackoff(t *testing.T) {
 		t.Fatalf("failures = %v, want one backoff failure", repository.failures)
 	}
 	failure := repository.failures[0]
-	if failure.id != repository.claimed[0].ID || failure.maxAttempts != maxAttempts ||
+	if failure.id != workID || failure.maxAttempts != maxAttempts ||
 		failure.cause != "searcher unavailable" {
 		t.Errorf("failure = %+v, want the claimed row with the attempt budget and cause", failure)
 	}
@@ -439,7 +449,14 @@ func TestRunDisabledNeverClaimsWork(t *testing.T) {
 	}
 }
 
-func (repository *fakeRepository) Defer(_ context.Context, id uuid.UUID, _ time.Duration, cause string) error {
-	repository.deferred = append(repository.deferred, failureRecord{id: id, cause: cause})
+func (repository *fakeRepository) Defer(_ context.Context, work models.ClaimedJob, _ time.Duration, cause string) error {
+	repository.deferred = append(repository.deferred, failureRecord{id: work.ID, cause: cause})
 	return nil
+}
+
+func (r *fakeRepository) CommitMemberships(ctx context.Context, work models.ClaimedJob, _ []uuid.UUID, fn func(models.Memberships) error) error {
+	if err := fn(r); err != nil {
+		return err
+	}
+	return r.Complete(ctx, work)
 }

@@ -11,11 +11,14 @@ import (
 	calendarmodels "github.com/Rahmannugar/macro-terminal/server/internal/calendar/models"
 	"github.com/Rahmannugar/macro-terminal/server/internal/common/ids"
 	entitymodels "github.com/Rahmannugar/macro-terminal/server/internal/entities/models"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/telemetry"
 	"github.com/Rahmannugar/macro-terminal/server/internal/mapping"
 	marketmodels "github.com/Rahmannugar/macro-terminal/server/internal/market/models"
 	"github.com/Rahmannugar/macro-terminal/server/internal/normalization"
 	"github.com/Rahmannugar/macro-terminal/server/internal/sources/models"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -32,7 +35,9 @@ const (
 
 type ConfigurationSource interface {
 	ListSourceConfigurationsWithSource(context.Context) ([]models.SourceConfigurationWithSource, error)
-	MarkSourceConfigurationsRun(context.Context, []uuid.UUID, time.Time) error
+	ClaimSourceRun(context.Context, uuid.UUID, uuid.UUID, time.Time, time.Time, time.Duration) (bool, bool, error)
+	RenewSourceRun(context.Context, uuid.UUID, uuid.UUID) error
+	FinishSourceRun(context.Context, uuid.UUID, uuid.UUID, func(context.Context, pgx.Tx) error) error
 }
 
 // SourceFetcher fetches one configuration; the fetcher implements it.
@@ -46,38 +51,20 @@ type DictionaryLoader interface {
 	Load(context.Context) (mapping.Dictionary, error)
 }
 
-// ArticleStore persists normalized candidates together with their mapping
-// outcomes; the articles repository implements it.
-type ArticleStore interface {
-	PersistArticles(
-		context.Context,
-		[]articlemodels.PersistEntry,
-	) (articlemodels.PersistStats, error)
+type RunWriters struct {
+	afterCommit func(func(context.Context))
+	Articles    func(context.Context, []articlemodels.PersistEntry) (articlemodels.PersistStats, error)
+	Events      func(context.Context, []calendarmodels.PersistEntry) (calendarmodels.PersistStats, error)
+	Candles     func(context.Context, []marketmodels.PersistCandle) (int64, error)
 }
+
+type BindRunWriters func(pgx.Tx, func(func(context.Context))) RunWriters
 
 // FeedNotifier signals connected clients that new articles were stored; the
 // event stream publisher implements it. Publishing is best-effort and never
 // fails a persist pass.
 type FeedNotifier interface {
 	NotifyFeedChanged(context.Context) error
-}
-
-// EventStore persists classified calendar events with their entity links;
-// the calendar repository implements it.
-type EventStore interface {
-	PersistEvents(
-		context.Context,
-		[]calendarmodels.PersistEntry,
-	) (calendarmodels.PersistStats, error)
-}
-
-// CandleStore persists one fetch window of price bars; the market
-// repository implements it.
-type CandleStore interface {
-	UpsertCandles(
-		context.Context,
-		[]marketmodels.PersistCandle,
-	) (int64, error)
 }
 
 // PairSource lists entity pairs so candle fetches resolve their symbol
@@ -93,9 +80,8 @@ type Runner struct {
 	configurations ConfigurationSource
 	fetcher        SourceFetcher
 	mapper         DictionaryLoader
-	articles       ArticleStore
-	events         EventStore
-	candles        CandleStore
+	bindWriters    BindRunWriters
+	timeout        time.Duration
 	pairs          PairSource
 	logger         *slog.Logger
 	cadences       Cadences
@@ -113,9 +99,8 @@ func NewRunner(
 	configurations ConfigurationSource,
 	fetcher SourceFetcher,
 	mapper DictionaryLoader,
-	articles ArticleStore,
-	events EventStore,
-	candles CandleStore,
+	bindWriters BindRunWriters,
+	timeout time.Duration,
 	pairs PairSource,
 	logger *slog.Logger,
 	cadences Cadences,
@@ -126,9 +111,8 @@ func NewRunner(
 		configurations: configurations,
 		fetcher:        fetcher,
 		mapper:         mapper,
-		articles:       articles,
-		events:         events,
-		candles:        candles,
+		bindWriters:    bindWriters,
+		timeout:        timeout,
 		pairs:          pairs,
 		logger:         logger,
 		cadences:       cadences,
@@ -172,9 +156,8 @@ func (runner *Runner) Wake() {
 	}
 }
 
-// runDue fetches configurations past their cadence. Dispatch times are
-// recorded before fetching, so a slow provider cannot become due again
-// early.
+// runDue checks cadence before preparing shared inputs. Each slot then
+// claims its own run against the current database state.
 func (runner *Runner) runDue(ctx context.Context) {
 	configurations, err := runner.configurations.ListSourceConfigurationsWithSource(ctx)
 	if err != nil {
@@ -199,22 +182,6 @@ func (runner *Runner) runDue(ctx context.Context) {
 		due = append(due, configuration)
 	}
 	if len(due) == 0 {
-		return
-	}
-
-	ids := make([]uuid.UUID, 0, len(due))
-	for _, configuration := range due {
-		ids = append(ids, configuration.ID)
-	}
-	if err := runner.configurations.MarkSourceConfigurationsRun(ctx, ids, now); err != nil {
-		if ctx.Err() != nil {
-			return
-		}
-		runner.logger.ErrorContext(ctx, "Failed to record schedule state",
-			"event", "ingestion.schedule.mark.failed",
-			"operation", "ingestion.run",
-			"error", err,
-		)
 		return
 	}
 
@@ -265,20 +232,108 @@ func (runner *Runner) runDue(ctx context.Context) {
 	for _, configuration := range due {
 		configuration := configuration
 		group.Go(func() error {
-			runner.fetchOne(ctx, configuration, dictionary, pairIDs)
+			runner.runSource(ctx, configuration, dictionary, pairIDs, now)
 			return nil
 		})
 	}
 	_ = group.Wait()
 }
 
-func (runner *Runner) fetchOne(
+func (runner *Runner) runSource(
 	ctx context.Context,
 	configuration models.SourceConfigurationWithSource,
 	dictionary *mapping.Dictionary,
 	pairIDs map[string]uuid.UUID,
+	dispatch time.Time,
 ) {
-	started := runner.now()
+	const stage = "ingestion"
+	if ctx.Err() != nil {
+		return
+	}
+	id, attempt := configuration.ID, uuid.New()
+	dueBefore := dispatch.Add(-runner.cadences.For(configuration.SourceName, configuration.SourceType))
+	started := time.Now()
+	claimed, reclaimed, err := runner.configurations.ClaimSourceRun(ctx, id, attempt, dispatch, dueBefore, runner.timeout)
+	if err != nil {
+		runner.logRunError(ctx, configuration, "claim", err)
+		return
+	}
+	if !claimed {
+		return
+	}
+	telemetry.Transition(ctx, stage, "claimed", 1)
+	if reclaimed {
+		telemetry.Transition(ctx, stage, "reclaimed", 1)
+	}
+
+	var afterCommit []func(context.Context)
+	var completed, failed bool
+	err = joblease.Run(ctx, runner.timeout, func(ctx context.Context) error {
+		return runner.configurations.RenewSourceRun(ctx, id, attempt)
+	}, func(ctx context.Context) error {
+		fetchStarted := runner.now()
+		result, fetchErr := runner.fetchOne(ctx, configuration, pairIDs, fetchStarted)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var persist func(context.Context, pgx.Tx) error
+		var persistErr error
+		if fetchErr == nil {
+			persist = func(ctx context.Context, tx pgx.Tx) error {
+				register := func(callback func(context.Context)) {
+					afterCommit = append(afterCommit, callback)
+				}
+				writers := runner.bindWriters(tx, register)
+				writers.afterCommit = register
+				persistErr = runner.storeResult(ctx, configuration, dictionary, pairIDs, result, fetchStarted, writers)
+				return persistErr
+			}
+		}
+		err := runner.configurations.FinishSourceRun(ctx, id, attempt, persist)
+		failed = fetchErr != nil || persistErr != nil
+		if persistErr != nil && ctx.Err() == nil {
+			// The rejected transaction has rolled back. Keep ordinary failures on their cadence.
+			afterCommit = nil
+			err = runner.configurations.FinishSourceRun(ctx, id, attempt, nil)
+		}
+		completed = err == nil
+		return err
+	})
+	telemetry.Processed(ctx, stage, started, 1)
+	if !completed {
+		runner.logRunError(ctx, configuration, "complete", err)
+		telemetry.Transition(ctx, stage, "interrupted", 1)
+		return
+	}
+	outcome := "done"
+	if failed {
+		outcome = "failed"
+	}
+	telemetry.Transition(ctx, stage, outcome, 1)
+	for _, callback := range afterCommit {
+		callback(ctx)
+	}
+}
+
+func (runner *Runner) logRunError(ctx context.Context, configuration models.SourceConfigurationWithSource, phase string, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	runner.logger.ErrorContext(ctx, "Source run interrupted",
+		"event", "ingestion.run.interrupted",
+		"phase", phase,
+		"source", configuration.SourceName,
+		"configuration_id", configuration.ID,
+		"error", err,
+	)
+}
+
+func (runner *Runner) fetchOne(
+	ctx context.Context,
+	configuration models.SourceConfigurationWithSource,
+	pairIDs map[string]uuid.UUID,
+	started time.Time,
+) (Result, error) {
 	if configuration.SourceType == "candles" && pairIDs == nil {
 		runner.logger.ErrorContext(ctx, "Candle fetch skipped: pair index unavailable",
 			"event", "ingestion.candles.persist.failed",
@@ -286,7 +341,7 @@ func (runner *Runner) fetchOne(
 			"source", configuration.SourceName,
 			"reason", "pair_index_unavailable",
 		)
-		return
+		return Result{}, errors.New("pair index unavailable")
 	}
 	result, err := runner.fetcher.Fetch(ctx, configuration)
 	if err != nil {
@@ -309,7 +364,7 @@ func (runner *Runner) fetchOne(
 				"error", err,
 			)
 		case ctx.Err() != nil:
-			return
+			return Result{}, ctx.Err()
 		default:
 			runner.logger.ErrorContext(ctx, "Fetch failed",
 				"event", "ingestion.fetch.failed",
@@ -321,15 +376,25 @@ func (runner *Runner) fetchOne(
 				"error", err,
 			)
 		}
-		return
+		return Result{}, err
 	}
+	return result, nil
+}
+
+func (runner *Runner) storeResult(
+	ctx context.Context,
+	configuration models.SourceConfigurationWithSource,
+	dictionary *mapping.Dictionary,
+	pairIDs map[string]uuid.UUID,
+	result Result,
+	started time.Time,
+	writers RunWriters,
+) error {
 	if configuration.SourceType == "candles" {
-		runner.fetchCandles(ctx, configuration, pairIDs, result, started)
-		return
+		return runner.storeCandles(ctx, configuration, pairIDs, result, started, writers)
 	}
 	if configuration.SourceType == "calendar" {
-		runner.fetchCalendar(ctx, configuration, dictionary, result, started)
-		return
+		return runner.storeCalendar(ctx, configuration, dictionary, result, started, writers)
 	}
 	feedItems := make([]normalization.FeedItem, 0, len(result.Items))
 	for _, item := range result.Items {
@@ -365,19 +430,20 @@ func (runner *Runner) fetchOne(
 		"duplicates", stats.Duplicates,
 		"invalid", stats.Invalid,
 	)
-	runner.storeCandidates(ctx, configuration, dictionary, candidates)
+	return runner.storeCandidates(ctx, configuration, dictionary, candidates, writers)
 }
 
-// fetchCandles resolves the configured pair, parses the provider's bar
+// storeCandles resolves the configured pair, parses the provider's bar
 // window, and upserts it. Bars are keyed by provider time, so a
 // re-delivered window rewrites the same rows instead of duplicating them.
-func (runner *Runner) fetchCandles(
+func (runner *Runner) storeCandles(
 	ctx context.Context,
 	configuration models.SourceConfigurationWithSource,
 	pairIDs map[string]uuid.UUID,
 	result Result,
 	started time.Time,
-) {
+	writers RunWriters,
+) error {
 	var configurationJSON struct {
 		Candle *struct {
 			PairSymbol string `json:"pair_symbol"`
@@ -393,7 +459,7 @@ func (runner *Runner) fetchCandles(
 			"reason", "configuration_invalid",
 			"error", err,
 		)
-		return
+		return err
 	}
 	metadata := configurationJSON.Candle
 	if metadata == nil || metadata.PairSymbol == "" || metadata.Timeframe == "" || metadata.Provider == "" {
@@ -403,7 +469,7 @@ func (runner *Runner) fetchCandles(
 			"source", configuration.SourceName,
 			"reason", "configuration_invalid",
 		)
-		return
+		return errors.New("invalid candle configuration")
 	}
 	pairID, ok := pairIDs[metadata.PairSymbol]
 	if !ok {
@@ -414,7 +480,7 @@ func (runner *Runner) fetchCandles(
 			"reason", "pair_unknown",
 			"pair_symbol", metadata.PairSymbol,
 		)
-		return
+		return errors.New("unknown candle pair")
 	}
 	batch, err := normalization.Candles(metadata.Provider, result.Body)
 	if err != nil {
@@ -426,7 +492,7 @@ func (runner *Runner) fetchCandles(
 			"pair_symbol", metadata.PairSymbol,
 			"error", err,
 		)
-		return
+		return err
 	}
 	entries := make([]marketmodels.PersistCandle, 0, len(batch.Candles))
 	for _, candle := range batch.Candles {
@@ -439,7 +505,7 @@ func (runner *Runner) fetchCandles(
 				"reason", "id_failed",
 				"error", err,
 			)
-			return
+			return err
 		}
 		entries = append(entries, marketmodels.PersistCandle{
 			ID:           id,
@@ -453,7 +519,7 @@ func (runner *Runner) fetchCandles(
 			Close:        candle.Close,
 		})
 	}
-	upserted, err := runner.candles.UpsertCandles(ctx, entries)
+	upserted, err := writers.Candles(ctx, entries)
 	if err != nil {
 		runner.logger.ErrorContext(ctx, "Candle store failed",
 			"event", "ingestion.candles.persist.failed",
@@ -463,21 +529,24 @@ func (runner *Runner) fetchCandles(
 			"pair_symbol", metadata.PairSymbol,
 			"error", err,
 		)
-		return
+		return err
 	}
-	runner.logger.InfoContext(ctx, "Candles persisted",
-		"event", "ingestion.candles.persisted",
-		"operation", "ingestion.persist.candles",
-		"source", configuration.SourceName,
-		"pair_symbol", metadata.PairSymbol,
-		"timeframe", metadata.Timeframe,
-		"provider", metadata.Provider,
-		"candles", upserted,
-		"malformed", batch.Malformed,
-		"attempts", result.Attempts,
-		"status_code", result.StatusCode,
-		"duration_ms", runner.now().Sub(started).Milliseconds(),
-	)
+	writers.afterCommit(func(ctx context.Context) {
+		runner.logger.InfoContext(ctx, "Candles persisted",
+			"event", "ingestion.candles.persisted",
+			"operation", "ingestion.persist.candles",
+			"source", configuration.SourceName,
+			"pair_symbol", metadata.PairSymbol,
+			"timeframe", metadata.Timeframe,
+			"provider", metadata.Provider,
+			"candles", upserted,
+			"malformed", batch.Malformed,
+			"attempts", result.Attempts,
+			"status_code", result.StatusCode,
+			"duration_ms", runner.now().Sub(started).Milliseconds(),
+		)
+	})
+	return nil
 }
 
 var (
@@ -497,17 +566,18 @@ var (
 	}
 )
 
-// fetchCalendar parses a calendar payload, classifies each indicator row,
+// storeCalendar parses a calendar payload, classifies each indicator row,
 // and stores it. Rows the vocabulary cannot name are skipped and counted;
 // non-calendar rows only reach the news pipeline when they carry their own
 // URL. A missing vocabulary therefore stores nothing rather than guessing.
-func (runner *Runner) fetchCalendar(
+func (runner *Runner) storeCalendar(
 	ctx context.Context,
 	configuration models.SourceConfigurationWithSource,
 	dictionary *mapping.Dictionary,
 	result Result,
 	started time.Time,
-) {
+	writers RunWriters,
+) error {
 	events, news, calendarStats := normalization.CalendarEvents(result.Body)
 
 	entries := make([]calendarmodels.PersistEntry, 0, len(events))
@@ -604,8 +674,10 @@ func (runner *Runner) fetchCalendar(
 		"foreign", foreign,
 	)
 
-	runner.storeEvents(ctx, configuration, entries, unclassified, unmappedNames)
-	runner.storeCandidates(ctx, configuration, dictionary, newsCandidates)
+	if err := runner.storeEvents(ctx, configuration, entries, unclassified, unmappedNames, writers); err != nil {
+		return err
+	}
+	return runner.storeCandidates(ctx, configuration, dictionary, newsCandidates, writers)
 }
 
 // storeEvents persists one calendar pass. Skipped rows are logged with
@@ -617,11 +689,12 @@ func (runner *Runner) storeEvents(
 	entries []calendarmodels.PersistEntry,
 	unclassified int,
 	unmappedNames []string,
-) {
-	stats, err := runner.events.PersistEvents(ctx, entries)
+	writers RunWriters,
+) error {
+	stats, err := writers.Events(ctx, entries)
 	if err != nil {
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
 		runner.logger.ErrorContext(ctx, "Failed to store calendar events",
 			"event", "ingestion.calendar.persist.failed",
@@ -630,18 +703,21 @@ func (runner *Runner) storeEvents(
 			"configuration_type", configuration.Type,
 			"error", err,
 		)
-		return
+		return err
 	}
-	runner.logger.InfoContext(ctx, "Calendar events stored",
-		"event", "ingestion.calendar.persisted",
-		"operation", "ingestion.calendar.persist",
-		"source", configuration.SourceName,
-		"configuration_type", configuration.Type,
-		"stored", stats.Stored,
-		"links_added", stats.LinksAdded,
-		"unclassified", unclassified,
-		"unmapped_names", unmappedNames,
-	)
+	writers.afterCommit(func(ctx context.Context) {
+		runner.logger.InfoContext(ctx, "Calendar events stored",
+			"event", "ingestion.calendar.persisted",
+			"operation", "ingestion.calendar.persist",
+			"source", configuration.SourceName,
+			"configuration_type", configuration.Type,
+			"stored", stats.Stored,
+			"links_added", stats.LinksAdded,
+			"unclassified", unclassified,
+			"unmapped_names", unmappedNames,
+		)
+	})
+	return nil
 }
 
 // storeCandidates maps one fetch's candidates when a dictionary is
@@ -652,9 +728,10 @@ func (runner *Runner) storeCandidates(
 	configuration models.SourceConfigurationWithSource,
 	dictionary *mapping.Dictionary,
 	candidates []normalization.Candidate,
-) {
+	writers RunWriters,
+) error {
 	if len(candidates) == 0 {
-		return
+		return nil
 	}
 
 	entries := make([]articlemodels.PersistEntry, 0, len(candidates))
@@ -704,7 +781,7 @@ func (runner *Runner) storeCandidates(
 		)
 	}
 	if len(entries) == 0 {
-		return
+		return nil
 	}
 
 	if dictionary != nil {
@@ -723,10 +800,10 @@ func (runner *Runner) storeCandidates(
 		)
 	}
 
-	stats, err := runner.articles.PersistArticles(ctx, entries)
+	stats, err := writers.Articles(ctx, entries)
 	if err != nil {
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
 		runner.logger.ErrorContext(ctx, "Failed to store articles",
 			"event", "ingestion.articles.persist.failed",
@@ -735,25 +812,32 @@ func (runner *Runner) storeCandidates(
 			"configuration_type", configuration.Type,
 			"error", err,
 		)
-		return
+		return err
 	}
-	runner.logger.InfoContext(ctx, "Articles stored",
-		"event", "ingestion.articles.persisted",
-		"operation", "ingestion.articles.persist",
-		"source", configuration.SourceName,
-		"configuration_type", configuration.Type,
-		"stored", len(entries),
-		"unmapped_queued", stats.UnmappedQueued,
-		"resolved", stats.Resolved,
-	)
-	if len(entries) > 0 && runner.notifier != nil {
-		if err := runner.notifier.NotifyFeedChanged(ctx); err != nil {
-			runner.logger.WarnContext(ctx, "Failed to publish feed signal",
-				"event", "ingestion.feed.signal.failed",
-				"operation", "ingestion.feed.signal",
-				"source", configuration.SourceName,
-				"error", err,
-			)
+	writers.afterCommit(func(ctx context.Context) {
+		runner.logger.InfoContext(ctx, "Articles stored",
+			"event", "ingestion.articles.persisted",
+			"operation", "ingestion.articles.persist",
+			"source", configuration.SourceName,
+			"configuration_type", configuration.Type,
+			"stored", len(entries),
+			"unmapped_queued", stats.UnmappedQueued,
+			"resolved", stats.Resolved,
+		)
+		if runner.notifier != nil {
+			runner.notifyFeed(ctx, configuration)
 		}
+	})
+	return nil
+}
+
+func (runner *Runner) notifyFeed(ctx context.Context, configuration models.SourceConfigurationWithSource) {
+	if err := runner.notifier.NotifyFeedChanged(ctx); err != nil {
+		runner.logger.WarnContext(ctx, "Failed to publish feed signal",
+			"event", "ingestion.feed.signal.failed",
+			"operation", "ingestion.feed.signal",
+			"source", configuration.SourceName,
+			"error", err,
+		)
 	}
 }

@@ -18,7 +18,7 @@ x-app-environment: &app-environment
   MACRO_TERMINAL_DATABASE_PASSWORD: ${MACRO_TERMINAL_DATABASE_PASSWORD:?set MACRO_TERMINAL_DATABASE_PASSWORD in the environment before starting}
   MACRO_TERMINAL_DATABASE_SSL_MODE: ${MACRO_TERMINAL_DATABASE_SSL_MODE:-disable}
   MACRO_TERMINAL_DATABASE_API_POOL_MAX: "20"
-  MACRO_TERMINAL_DATABASE_WORKER_POOL_MAX: "10"
+  MACRO_TERMINAL_DATABASE_WORKER_POOL_MAX: "22"
   MACRO_TERMINAL_REDIS_URL: redis://redis:6379/0
   MACRO_TERMINAL_AHNLICH_DB_ADDR: ahnlich-db:1369
   MACRO_TERMINAL_AUTH_BASE_URL: ${MACRO_TERMINAL_AUTH_BASE_URL:-}
@@ -30,7 +30,23 @@ x-app-environment: &app-environment
   MACRO_TERMINAL_AI_BACKUP_API_KEY: ${MACRO_TERMINAL_AI_BACKUP_API_KEY:-}
   MACRO_TERMINAL_AI_MODEL: ${MACRO_TERMINAL_AI_MODEL:-gemini-3.1-flash-lite}
   MACRO_TERMINAL_AI_EXPLANATION_MODEL: ${MACRO_TERMINAL_AI_EXPLANATION_MODEL:-gemini-3.5-flash-lite}
-  MACRO_TERMINAL_AI_EMBEDDING_MODEL: ${MACRO_TERMINAL_AI_EMBEDDING_MODEL:-gemini-embedding-001}
+  MACRO_TERMINAL_AHNLICH_AI_ADDR: ahnlich-ai:1370
+  MACRO_TERMINAL_WORKER_ENQUEUE_BATCH: ${MACRO_TERMINAL_WORKER_ENQUEUE_BATCH:-100}
+  MACRO_TERMINAL_WORKER_CLAIM_BATCH: ${MACRO_TERMINAL_WORKER_CLAIM_BATCH:-200}
+  MACRO_TERMINAL_WORKER_HYDRATION_CONCURRENCY: ${MACRO_TERMINAL_WORKER_HYDRATION_CONCURRENCY:-50}
+  MACRO_TERMINAL_WORKER_HYDRATION_TIMEOUT: ${MACRO_TERMINAL_WORKER_HYDRATION_TIMEOUT:-2m}
+  MACRO_TERMINAL_WORKER_CLUSTERING_CONCURRENCY: ${MACRO_TERMINAL_WORKER_CLUSTERING_CONCURRENCY:-50}
+  MACRO_TERMINAL_WORKER_CLUSTERING_TIMEOUT: ${MACRO_TERMINAL_WORKER_CLUSTERING_TIMEOUT:-2m}
+  MACRO_TERMINAL_WORKER_ENRICHMENT_BATCH: ${MACRO_TERMINAL_WORKER_ENRICHMENT_BATCH:-10}
+  MACRO_TERMINAL_WORKER_ENRICHMENT_TIMEOUT: ${MACRO_TERMINAL_WORKER_ENRICHMENT_TIMEOUT:-2m}
+  MACRO_TERMINAL_WORKER_INDEXING_BATCH: ${MACRO_TERMINAL_WORKER_INDEXING_BATCH:-10}
+  MACRO_TERMINAL_WORKER_INDEXING_TIMEOUT: ${MACRO_TERMINAL_WORKER_INDEXING_TIMEOUT:-2m}
+  MACRO_TERMINAL_WORKER_NOTIFICATION_FANOUT_TIMEOUT: ${MACRO_TERMINAL_WORKER_NOTIFICATION_FANOUT_TIMEOUT:-2m}
+  MACRO_TERMINAL_WORKER_WEBHOOK_DELIVERY_TIMEOUT: ${MACRO_TERMINAL_WORKER_WEBHOOK_DELIVERY_TIMEOUT:-45s}
+  MACRO_TERMINAL_WORKER_EMAIL_DELIVERY_TIMEOUT: ${MACRO_TERMINAL_WORKER_EMAIL_DELIVERY_TIMEOUT:-45s}
+  MACRO_TERMINAL_WORKER_INGESTION_TIMEOUT: ${MACRO_TERMINAL_WORKER_INGESTION_TIMEOUT:-2m}
+  MACRO_TERMINAL_WORKER_BACKFILL_TIMEOUT: ${MACRO_TERMINAL_WORKER_BACKFILL_TIMEOUT:-2m}
+  MACRO_TERMINAL_WORKER_RETENTION_TIMEOUT: ${MACRO_TERMINAL_WORKER_RETENTION_TIMEOUT:-2m}
   MACRO_TERMINAL_RESEND_API_KEY: ${MACRO_TERMINAL_RESEND_API_KEY:-}
   MACRO_TERMINAL_RESEND_NOREPLY_FROM: ${MACRO_TERMINAL_RESEND_NOREPLY_FROM:-}
   MACRO_TERMINAL_SECRETS_ARN: ${MACRO_TERMINAL_SECRETS_ARN:-}
@@ -85,6 +101,22 @@ services:
       start_period: 5s
     restart: unless-stopped
 
+  ahnlich-ai:
+    image: ghcr.io/deven96/ahnlich-ai:latest
+    command: >
+      "ahnlich-ai run --host 0.0.0.0 --without-db
+      --supported-models bge-base-en-v1.5
+      --model-cache-location /root/.ahnlich/models"
+    volumes:
+      - ahnlich-ai-models:/root/.ahnlich/models
+    healthcheck:
+      test: ["CMD-SHELL", "echo 'PING' | ahnlich-cli ahnlich --agent ai --host 127.0.0.1 --port 1370 --no-interactive"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 3m
+    restart: unless-stopped
+
   otel-collector:
     image: otel/opentelemetry-collector-contrib:0.161.0
     user: "0:0"
@@ -126,6 +158,8 @@ services:
         condition: service_healthy
       ahnlich-db:
         condition: service_healthy
+      ahnlich-ai:
+        condition: service_healthy
       otel-collector:
         condition: service_started
       migrate:
@@ -142,6 +176,8 @@ services:
       redis:
         condition: service_healthy
       ahnlich-db:
+        condition: service_healthy
+      ahnlich-ai:
         condition: service_healthy
       otel-collector:
         condition: service_started
@@ -163,6 +199,7 @@ services:
 volumes:
   postgres-data:
   redis-data:
+  ahnlich-ai-models:
   ahnlich-db-data:
 
 configs:

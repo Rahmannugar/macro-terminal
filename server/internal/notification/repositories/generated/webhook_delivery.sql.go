@@ -19,28 +19,45 @@ WITH due AS (
       AND status = 'pending'
       AND available_at <= now()
     ORDER BY available_at, id
-    LIMIT $1
+    LIMIT $4
     FOR UPDATE SKIP LOCKED
 )
 UPDATE outbox
 SET status     = 'processing',
     attempts   = outbox.attempts + 1,
+    attempt_id = $1::uuid,
+    lease_until = clock_timestamp() + make_interval(secs => $2::double precision),
+    execution_deadline = clock_timestamp() + make_interval(secs => $3::double precision),
     updated_at = now()
 FROM due
 WHERE outbox.id = due.id
 RETURNING outbox.id,
           (outbox.payload->>'notification_id')::uuid AS notification_id,
-          outbox.attempts
+          outbox.attempts,
+          EXTRACT(EPOCH FROM (now() - outbox.available_at))::float8 AS wait_seconds
 `
+
+type ClaimWebhookBatchParams struct {
+	ClaimID        uuid.UUID
+	LeaseSeconds   float64
+	TimeoutSeconds float64
+	BatchLimit     int32
+}
 
 type ClaimWebhookBatchRow struct {
 	ID             uuid.UUID
 	NotificationID uuid.UUID
 	Attempts       int32
+	WaitSeconds    float64
 }
 
-func (q *Queries) ClaimWebhookBatch(ctx context.Context, limit int32) ([]ClaimWebhookBatchRow, error) {
-	rows, err := q.db.Query(ctx, claimWebhookBatch, limit)
+func (q *Queries) ClaimWebhookBatch(ctx context.Context, arg ClaimWebhookBatchParams) ([]ClaimWebhookBatchRow, error) {
+	rows, err := q.db.Query(ctx, claimWebhookBatch,
+		arg.ClaimID,
+		arg.LeaseSeconds,
+		arg.TimeoutSeconds,
+		arg.BatchLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -48,7 +65,12 @@ func (q *Queries) ClaimWebhookBatch(ctx context.Context, limit int32) ([]ClaimWe
 	var items []ClaimWebhookBatchRow
 	for rows.Next() {
 		var i ClaimWebhookBatchRow
-		if err := rows.Scan(&i.ID, &i.NotificationID, &i.Attempts); err != nil {
+		if err := rows.Scan(
+			&i.ID,
+			&i.NotificationID,
+			&i.Attempts,
+			&i.WaitSeconds,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -59,17 +81,27 @@ func (q *Queries) ClaimWebhookBatch(ctx context.Context, limit int32) ([]ClaimWe
 	return items, nil
 }
 
-const completeWebhookJob = `-- name: CompleteWebhookJob :exec
+const completeWebhookJob = `-- name: CompleteWebhookJob :one
 UPDATE outbox
 SET status     = 'done',
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
 WHERE id = $1
-  AND status = 'processing'
+  AND type = 'webhook_delivery' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $2::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
-func (q *Queries) CompleteWebhookJob(ctx context.Context, id uuid.UUID) error {
-	_, err := q.db.Exec(ctx, completeWebhookJob, id)
-	return err
+type CompleteWebhookJobParams struct {
+	ID      uuid.UUID
+	ClaimID uuid.UUID
+}
+
+func (q *Queries) CompleteWebhookJob(ctx context.Context, arg CompleteWebhookJobParams) (string, error) {
+	row := q.db.QueryRow(ctx, completeWebhookJob, arg.ID, arg.ClaimID)
+	var status string
+	err := row.Scan(&status)
+	return status, err
 }
 
 const enqueueWebhookDeliveries = `-- name: EnqueueWebhookDeliveries :execrows
@@ -100,50 +132,67 @@ func (q *Queries) EnqueueWebhookDeliveries(ctx context.Context, limit int32) (in
 	return result.RowsAffected(), nil
 }
 
-const failWebhookJob = `-- name: FailWebhookJob :exec
+const failWebhookJob = `-- name: FailWebhookJob :one
 UPDATE outbox
-SET status = CASE
-                 WHEN attempts >= $2 THEN 'failed'
+SET deferred = false, status = CASE
+                 WHEN attempts >= $1 THEN 'failed'
                  ELSE 'pending'
     END,
     available_at = CASE
-                       WHEN attempts >= $2 THEN available_at
+                       WHEN attempts >= $1 THEN available_at
                        ELSE now() + make_interval(secs => LEAST(30 * power(2, attempts - 1), 3600))
         END,
-    last_error  = $3,
-    updated_at  = now()
-WHERE id = $1
-  AND status = 'processing'
+    last_error   = $2,
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
+    updated_at   = now()
+WHERE id = $3
+  AND type = 'webhook_delivery' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $4::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
 type FailWebhookJobParams struct {
-	ID        uuid.UUID
-	Attempts  int32
-	LastError *string
+	MaxAttempts int32
+	LastError   *string
+	ID          uuid.UUID
+	ClaimID     uuid.UUID
 }
 
-func (q *Queries) FailWebhookJob(ctx context.Context, arg FailWebhookJobParams) error {
-	_, err := q.db.Exec(ctx, failWebhookJob, arg.ID, arg.Attempts, arg.LastError)
-	return err
+func (q *Queries) FailWebhookJob(ctx context.Context, arg FailWebhookJobParams) (string, error) {
+	row := q.db.QueryRow(ctx, failWebhookJob,
+		arg.MaxAttempts,
+		arg.LastError,
+		arg.ID,
+		arg.ClaimID,
+	)
+	var status string
+	err := row.Scan(&status)
+	return status, err
 }
 
-const failWebhookJobPermanently = `-- name: FailWebhookJobPermanently :exec
+const failWebhookJobPermanently = `-- name: FailWebhookJobPermanently :one
 UPDATE outbox
 SET status     = 'failed',
-    last_error = $2,
+    last_error = $1,
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
-WHERE id = $1
-  AND status = 'processing'
+WHERE id = $2
+  AND type = 'webhook_delivery' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $3::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
 type FailWebhookJobPermanentlyParams struct {
-	ID        uuid.UUID
 	LastError *string
+	ID        uuid.UUID
+	ClaimID   uuid.UUID
 }
 
-func (q *Queries) FailWebhookJobPermanently(ctx context.Context, arg FailWebhookJobPermanentlyParams) error {
-	_, err := q.db.Exec(ctx, failWebhookJobPermanently, arg.ID, arg.LastError)
-	return err
+func (q *Queries) FailWebhookJobPermanently(ctx context.Context, arg FailWebhookJobPermanentlyParams) (string, error) {
+	row := q.db.QueryRow(ctx, failWebhookJobPermanently, arg.LastError, arg.ID, arg.ClaimID)
+	var status string
+	err := row.Scan(&status)
+	return status, err
 }
 
 const getWebhookDelivery = `-- name: GetWebhookDelivery :one
@@ -201,18 +250,43 @@ func (q *Queries) GetWebhookDelivery(ctx context.Context, id uuid.UUID) (GetWebh
 	return i, err
 }
 
-const reclaimStaleWebhookJobs = `-- name: ReclaimStaleWebhookJobs :execrows
+const heartbeatWebhookClaim = `-- name: HeartbeatWebhookClaim :execrows
 UPDATE outbox
-SET status      = 'pending',
-    available_at = now(),
-    updated_at  = now()
+SET lease_until = clock_timestamp() + make_interval(secs => $1::double precision)
 WHERE type = 'webhook_delivery'
   AND status = 'processing'
-  AND updated_at < now() - interval '10 minutes'
+  AND id = $2 AND attempt_id = $3::uuid
+  AND outbox_claim_current(attempt_id, $3::uuid, lease_until, execution_deadline)
 `
 
-func (q *Queries) ReclaimStaleWebhookJobs(ctx context.Context) (int64, error) {
-	result, err := q.db.Exec(ctx, reclaimStaleWebhookJobs)
+type HeartbeatWebhookClaimParams struct {
+	LeaseSeconds float64
+	ID           uuid.UUID
+	ClaimID      uuid.UUID
+}
+
+func (q *Queries) HeartbeatWebhookClaim(ctx context.Context, arg HeartbeatWebhookClaimParams) (int64, error) {
+	result, err := q.db.Exec(ctx, heartbeatWebhookClaim, arg.LeaseSeconds, arg.ID, arg.ClaimID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const reclaimStaleWebhookJobs = `-- name: ReclaimStaleWebhookJobs :execrows
+UPDATE outbox
+SET status = 'pending',
+    available_at = now(),
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
+    updated_at = now()
+WHERE type = 'webhook_delivery'
+  AND status = 'processing'
+  AND ((attempt_id IS NULL AND updated_at < now() - interval '10 minutes')
+       OR LEAST(lease_until, execution_deadline) + make_interval(secs => $1::double precision) <= clock_timestamp())
+`
+
+func (q *Queries) ReclaimStaleWebhookJobs(ctx context.Context, graceSeconds float64) (int64, error) {
+	result, err := q.db.Exec(ctx, reclaimStaleWebhookJobs, graceSeconds)
 	if err != nil {
 		return 0, err
 	}

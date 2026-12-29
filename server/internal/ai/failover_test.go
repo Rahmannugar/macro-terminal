@@ -10,7 +10,7 @@ import (
 
 func TestBackupKeyRetriesProviderOverloadWithIndependentKey(t *testing.T) {
 	var keys []string
-	client := &http.Client{Transport: embeddingRoundTrip(func(request *http.Request) (*http.Response, error) {
+	client := &http.Client{Transport: providerRoundTrip(func(request *http.Request) (*http.Response, error) {
 		keys = append(keys, request.Header.Get("x-goog-api-key"))
 		body, err := io.ReadAll(request.Body)
 		_ = request.Body.Close()

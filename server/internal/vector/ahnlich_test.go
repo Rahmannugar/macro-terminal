@@ -9,10 +9,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Rahmannugar/macro-terminal/server/internal/ai"
 	dbquery "github.com/deven96/ahnlich/sdk/ahnlich-client-go/grpc/db/query"
 	dbserver "github.com/deven96/ahnlich/sdk/ahnlich-client-go/grpc/db/server"
 	"github.com/deven96/ahnlich/sdk/ahnlich-client-go/grpc/keyval"
+	"github.com/deven96/ahnlich/sdk/ahnlich-client-go/grpc/metadata"
 	dbsvc "github.com/deven96/ahnlich/sdk/ahnlich-client-go/grpc/services/db_service"
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
@@ -23,6 +23,8 @@ type testDB struct {
 	existing []*keyval.DbStoreEntry
 	searched []float32
 	stored   int
+	setError error
+	deleted  []*dbquery.DelPred
 }
 
 func (db *testDB) GetPred(context.Context, *dbquery.GetPred, ...grpc.CallOption) (*dbserver.Get, error) {
@@ -43,7 +45,52 @@ func (*testDB) CreatePredIndex(context.Context, *dbquery.CreatePredIndex, ...grp
 }
 func (db *testDB) Set(context.Context, *dbquery.Set, ...grpc.CallOption) (*dbserver.Set, error) {
 	db.stored++
-	return &dbserver.Set{}, nil
+	return &dbserver.Set{}, db.setError
+}
+
+func (db *testDB) DelPred(_ context.Context, request *dbquery.DelPred, _ ...grpc.CallOption) (*dbserver.Del, error) {
+	db.deleted = append(db.deleted, request)
+	return &dbserver.Del{}, nil
+}
+
+func TestIndexReconciliationAndVersionGuard(t *testing.T) {
+	old := Article{ID: uuid.New(), Content: "old article", IndexStartedAt: time.Unix(100, 0)}
+	current := old
+	current.Content = "new article"
+	current.IndexStartedAt = old.IndexStartedAt.Add(time.Second)
+	entry := func(article Article) *keyval.DbStoreEntry {
+		return &keyval.DbStoreEntry{
+			Key: &keyval.StoreKey{Key: make([]float32, articleDimensions)},
+			Value: &keyval.StoreValue{Value: map[string]*metadata.MetadataValue{
+				indexVersionKey:     metadataValue(article.IndexStartedAt.UTC().Format(indexVersionFormat)),
+				inputFingerprintKey: metadataValue(articleFingerprint(article)),
+			}},
+		}
+	}
+	db := &testDB{existing: []*keyval.DbStoreEntry{entry(old), entry(current)}}
+	store := &ahnlichStore{client: db}
+	if exists, err := store.HasCurrentVector(t.Context(), current); err != nil || !exists {
+		t.Fatalf("current vector = %v, %v", exists, err)
+	}
+	if exists, err := store.HasCurrentVector(t.Context(), old); err != nil || exists {
+		t.Fatalf("old vector = %v, %v", exists, err)
+	}
+	if err := store.storeVector(t.Context(), old, []float32{1, 0}); !errors.Is(err, ErrSuperseded) || db.stored != 0 {
+		t.Fatalf("superseded write = %v, set count = %d", err, db.stored)
+	}
+	db.existing = []*keyval.DbStoreEntry{entry(old)}
+	db.setError = errors.New("store unavailable")
+	if err := store.storeVector(t.Context(), current, []float32{1, 0}); err == nil || len(db.deleted) != 0 {
+		t.Fatalf("failed replacement = %v, delete count = %d", err, len(db.deleted))
+	}
+	db.setError = nil
+	if err := store.storeVector(t.Context(), current, []float32{1, 0}); err != nil || len(db.deleted) != 1 {
+		t.Fatalf("successful replacement = %v, delete count = %d", err, len(db.deleted))
+	}
+	version := db.deleted[0].Condition.GetAnd().GetRight().GetValue().GetEquals().GetValue().GetRawString()
+	if version != old.IndexStartedAt.UTC().Format(indexVersionFormat) {
+		t.Fatalf("delete version = %q, want previous version", version)
+	}
 }
 
 func TestRelatedUsesStoredVectorWithoutAnEmbedder(t *testing.T) {
@@ -58,50 +105,6 @@ func TestRelatedUsesStoredVectorWithoutAnEmbedder(t *testing.T) {
 	db.existing = nil
 	if _, err := store.FindSimilarArticles(t.Context(), Article{ID: uuid.New()}, 10); !errors.Is(err, ErrNotIndexed) {
 		t.Fatalf("missing vector error = %v", err)
-	}
-}
-
-type chunkEmbedder struct{ calls int }
-
-func (*chunkEmbedder) Embed(context.Context, string) ([]float32, error) {
-	panic("unexpected query embedding")
-}
-func (embedder *chunkEmbedder) EmbedBatch(_ context.Context, texts []string) ([][]float32, error) {
-	embedder.calls++
-	if embedder.calls > 1 {
-		return nil, &ai.DeferredError{Reason: "local_budget", Delay: time.Minute}
-	}
-	vectors := make([][]float32, len(texts))
-	for i := range vectors {
-		vectors[i] = []float32{0.3, 0.7}
-	}
-	return vectors, nil
-}
-
-func TestBatchDeferralPreservesStoredChunks(t *testing.T) {
-	db := &testDB{}
-	embedder := &chunkEmbedder{}
-	store := &ahnlichStore{client: db, embedder: embedder}
-	articles := make([]Article, 39)
-	for i := range articles {
-		articles[i] = Article{ID: uuid.New(), Content: strings.Repeat("x", 6000)}
-	}
-	errs, err := store.StoreArticles(t.Context(), articles)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if db.stored != 3 || len(errs) != 39 {
-		t.Fatalf("stored=%d errors=%d", db.stored, len(errs))
-	}
-	for i, itemErr := range errs {
-		if i < 3 && itemErr != nil {
-			t.Fatalf("stored article failed: %v", itemErr)
-		}
-		if i >= 3 {
-			if _, ok := ai.ProviderDeferral(itemErr); !ok {
-				t.Fatalf("unfinished article %d not deferred: %v", i, itemErr)
-			}
-		}
 	}
 }
 

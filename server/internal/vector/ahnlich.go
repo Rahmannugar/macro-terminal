@@ -2,13 +2,14 @@ package vector
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 	"unicode/utf8"
 
-	"github.com/Rahmannugar/macro-terminal/server/internal/ai"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/circuitbreaker"
 	"github.com/deven96/ahnlich/sdk/ahnlich-client-go/grpc/algorithm/algorithms"
 	dbquery "github.com/deven96/ahnlich/sdk/ahnlich-client-go/grpc/db/query"
@@ -16,6 +17,7 @@ import (
 	"github.com/deven96/ahnlich/sdk/ahnlich-client-go/grpc/keyval"
 	"github.com/deven96/ahnlich/sdk/ahnlich-client-go/grpc/metadata"
 	"github.com/deven96/ahnlich/sdk/ahnlich-client-go/grpc/predicates"
+	aisvc "github.com/deven96/ahnlich/sdk/ahnlich-client-go/grpc/services/ai_service"
 	dbsvc "github.com/deven96/ahnlich/sdk/ahnlich-client-go/grpc/services/db_service"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
@@ -26,43 +28,45 @@ import (
 )
 
 var ErrNotIndexed = errors.New("article has no stored vector")
+var ErrSuperseded = errors.New("article has a vector from a newer attempt")
 
 const (
-	articleStore   = "articles"
-	articleIDKey   = "article_id"
-	publishedAtKey = "published_at"
-	requestWindow  = 60 * time.Second
+	articleStore        = "articles_bge_base_en_v15"
+	articleIDKey        = "article_id"
+	publishedAtKey      = "published_at"
+	indexVersionKey     = "index_version"
+	inputFingerprintKey = "input_fingerprint"
+	indexVersionFormat  = "2006-01-02T15:04:05.000000000Z"
+	articleDimensions   = 768
+	requestWindow       = 60 * time.Second
 	// Bound vector payloads to the supported search window and its lookahead.
 	maxSearchNeighbors = 201
-	// Bound UTF-8 bytes as well as batch cost for non-English input.
-	maxEmbedChars = 6000
+	// Leave room for special tokens even if every input byte is a token.
+	maxEmbedChars = 500
 )
 
-var articlePredicates = []string{articleIDKey, publishedAtKey}
+var articlePredicates = []string{articleIDKey, publishedAtKey, indexVersionKey}
 
 type ahnlichStore struct {
 	conn     *grpc.ClientConn
 	client   dbsvc.DBServiceClient
-	embedder ai.Embedder
+	embedder embedder
 }
 
-// NewClient dials Ahnlich DB once; Gemini embeds text and the store keeps the vectors.
-func NewClient(addr string, embedder ai.Embedder, circuit circuitbreaker.Controller) (Client, error) {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithUnaryInterceptor(circuitInterceptor(circuit, "ahnlich:"+addr)))
-	if err != nil {
-		return nil, fmt.Errorf("create Ahnlich client for %q: %w", addr, err)
+func NewClient(addr, aiAddr string, circuit circuitbreaker.Controller) (Client, error) {
+	dial := func(target string) (*grpc.ClientConn, error) {
+		return grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithUnaryInterceptor(circuitInterceptor(circuit, "ahnlich:"+target)))
 	}
-	return &ahnlichStore{conn: conn, client: dbsvc.NewDBServiceClient(conn), embedder: embedder}, nil
-}
-
-// NewIndexer returns the indexing half of the client.
-func NewIndexer(addr string, embedder ai.Embedder, circuit circuitbreaker.Controller) (Indexer, error) {
-	return NewClient(addr, embedder, circuit)
-}
-
-// NewSearcher returns the search half of the client.
-func NewSearcher(addr string, embedder ai.Embedder, circuit circuitbreaker.Controller) (Searcher, error) {
-	return NewClient(addr, embedder, circuit)
+	conn, err := dial(addr)
+	if err != nil {
+		return nil, fmt.Errorf("create Ahnlich DB client: %w", err)
+	}
+	inference, err := dial(aiAddr)
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("create Ahnlich AI client: %w", err)
+	}
+	return &ahnlichStore{conn: conn, client: dbsvc.NewDBServiceClient(conn), embedder: bge{client: aisvc.NewAIServiceClient(inference)}}, nil
 }
 
 func (store *ahnlichStore) StoreArticle(ctx context.Context, article Article) error {
@@ -82,40 +86,54 @@ func (store *ahnlichStore) StoreArticles(ctx context.Context, articles []Article
 	}
 
 	inputs := make([]string, len(articles))
+	started := time.Now()
 	for index, article := range articles {
 		inputs[index] = embedInput(article)
 	}
 	errs := make([]error, len(articles))
-	for start := 0; start < len(inputs); {
-		end := ai.EmbeddingBatchEnd(inputs, start)
-		started := time.Now()
-		vectors, err := store.embedder.EmbedBatch(ctx, inputs[start:end])
-		tokens := 0
-		for _, input := range inputs[start:end] {
-			tokens += ai.EmbeddingCost(input)
-		}
-		if err != nil {
-			// Keep earlier chunks stored; only unfinished work is retried.
-			for index := start; index < len(errs); index++ {
-				errs[index] = fmt.Errorf("embed articles: %w", err)
-			}
-			return errs, nil
-		}
-		chunkCtx, cancel := context.WithTimeout(ctx, requestWindow)
-		err = store.ensureStore(chunkCtx, uint32(len(vectors[0])))
-		for index := start; index < end; index++ {
-			if err != nil {
-				errs[index] = err
-			} else {
-				errs[index] = store.storeVector(chunkCtx, articles[index], vectors[index-start])
-			}
-		}
-		cancel()
-		slog.InfoContext(ctx, "Embedding batch completed", "event", "embedding.batch_completed", "articles", end-start,
-			"estimated_tokens", tokens, "duration_ms", time.Since(started).Milliseconds())
-		start = end
+	vectors, err := store.embedder.EmbedBatch(ctx, inputs)
+	if err != nil {
+		return nil, err
 	}
+	chunkCtx, cancel := context.WithTimeout(ctx, requestWindow)
+	defer cancel()
+	if err = store.ensureStore(chunkCtx, uint32(len(vectors[0]))); err != nil {
+		return nil, err
+	}
+	for i, article := range articles {
+		if article.IndexStartedAt.IsZero() {
+			article.IndexStartedAt = started
+		}
+		errs[i] = store.storeVector(chunkCtx, article, vectors[i])
+	}
+	slog.InfoContext(ctx, "Embedding batch completed", "event", "embedding.batch_completed", "articles", len(articles), "duration_ms", time.Since(started).Milliseconds())
 	return errs, nil
+}
+
+func (store *ahnlichStore) HasCurrentVector(ctx context.Context, article Article) (bool, error) {
+	existing, err := store.client.GetPred(ctx, &dbquery.GetPred{Store: articleStore, Condition: articleCondition(article.ID)})
+	if err != nil {
+		// A rebuild or a fresh deployment can start with no store at all.
+		if store.articleStoreMissing(ctx) {
+			return false, nil
+		}
+		return false, fmt.Errorf("check existing article vector: %w", err)
+	}
+	entry := newestVector(existing.GetEntries())
+	return entry != nil && len(entry.GetKey().GetKey()) == articleDimensions && storeValueString(entry.Value, inputFingerprintKey) == articleFingerprint(article), nil
+}
+
+func (store *ahnlichStore) articleStoreMissing(ctx context.Context) bool {
+	stores, err := store.client.ListStores(ctx, &dbquery.ListStores{})
+	if err != nil {
+		return false
+	}
+	for _, info := range stores.GetStores() {
+		if info.GetName() == articleStore {
+			return false
+		}
+	}
+	return true
 }
 
 func (store *ahnlichStore) storeVector(ctx context.Context, article Article, vector []float32) error {
@@ -127,13 +145,9 @@ func (store *ahnlichStore) storeVector(ctx context.Context, article Article, vec
 	if err != nil {
 		return fmt.Errorf("look up existing article vector: %w", err)
 	}
-	if len(existing.Entries) > 0 {
-		if _, err := store.client.DelPred(ctx, &dbquery.DelPred{
-			Store:     articleStore,
-			Condition: condition,
-		}); err != nil {
-			return fmt.Errorf("remove stale article vector: %w", err)
-		}
+	version := article.IndexStartedAt.UTC().Format(indexVersionFormat)
+	if newest := newestVector(existing.GetEntries()); newest != nil && storeValueString(newest.Value, indexVersionKey) > version {
+		return ErrSuperseded
 	}
 
 	_, err = store.client.Set(ctx, &dbquery.Set{
@@ -141,15 +155,44 @@ func (store *ahnlichStore) storeVector(ctx context.Context, article Article, vec
 		Inputs: []*keyval.DbStoreEntry{{
 			Key: &keyval.StoreKey{Key: vector},
 			Value: &keyval.StoreValue{Value: map[string]*metadata.MetadataValue{
-				articleIDKey:   metadataValue(article.ID.String()),
-				publishedAtKey: metadataValue(formatPublishedAt(article.PublishedAt)),
+				articleIDKey:        metadataValue(article.ID.String()),
+				publishedAtKey:      metadataValue(formatPublishedAt(article.PublishedAt)),
+				indexVersionKey:     metadataValue(version),
+				inputFingerprintKey: metadataValue(articleFingerprint(article)),
 			}},
 		}},
 	})
 	if err != nil {
 		return fmt.Errorf("store article vector: %w", err)
 	}
+	for _, entry := range existing.GetEntries() {
+		previous := storeValueString(entry.GetValue(), indexVersionKey)
+		if previous == "" || previous >= version || slices.Equal(entry.GetKey().GetKey(), vector) {
+			continue
+		}
+		// Delete by the observed version so a replacement written after the lookup survives.
+		obsolete := &predicates.PredicateCondition{Kind: &predicates.PredicateCondition_And{And: &predicates.AndCondition{
+			Left: condition, Right: metadataCondition(indexVersionKey, previous),
+		}}}
+		if _, err := store.client.DelPred(ctx, &dbquery.DelPred{Store: articleStore, Condition: obsolete}); err != nil {
+			return fmt.Errorf("remove superseded article vector: %w", err)
+		}
+	}
 	return nil
+}
+
+func newestVector(entries []*keyval.DbStoreEntry) *keyval.DbStoreEntry {
+	var newest *keyval.DbStoreEntry
+	for _, entry := range entries {
+		if entry.GetKey() != nil && (newest == nil || storeValueString(entry.Value, indexVersionKey) > storeValueString(newest.Value, indexVersionKey)) {
+			newest = entry
+		}
+	}
+	return newest
+}
+
+func articleFingerprint(article Article) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q:%s", embedInput(article), formatPublishedAt(article.PublishedAt)))))
 }
 
 // ensureStore creates the store with the embedding dimension on first use; repeat calls are no-ops unless the dimension changed.
@@ -178,8 +221,36 @@ func (store *ahnlichStore) ensureStore(ctx context.Context, dimension uint32) er
 	return nil
 }
 
-// DeleteArticles removes each article's vector by its article_id predicate. A missing
-// article is a no-op so retention never fails on a vector that was already removed.
+// ExistingArticleVectors checks the stored versions without calling the embedder.
+func (store *ahnlichStore) ExistingArticleVectors(ctx context.Context, ids []uuid.UUID) ([]uuid.UUID, error) {
+	ctx, cancel := context.WithTimeout(ctx, requestWindow)
+	defer cancel()
+
+	var present []uuid.UUID
+	for chunk := range slices.Chunk(ids, 50) {
+		result, err := store.client.GetPred(ctx, &dbquery.GetPred{
+			Store: articleStore, Condition: articleIDsCondition(chunk),
+		})
+		if err != nil {
+			if store.articleStoreMissing(ctx) {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("check article vectors for retention: %w", err)
+		}
+		found := make(map[string]bool, len(chunk))
+		for _, entry := range result.GetEntries() {
+			found[entry.GetValue().GetValue()[articleIDKey].GetRawString()] = true
+		}
+		for _, id := range chunk {
+			if found[id.String()] {
+				present = append(present, id)
+			}
+		}
+	}
+	return present, nil
+}
+
+// DeleteArticles removes all stored versions of the selected articles.
 func (store *ahnlichStore) DeleteArticles(ctx context.Context, ids []uuid.UUID) error {
 	if len(ids) == 0 {
 		return nil
@@ -187,15 +258,27 @@ func (store *ahnlichStore) DeleteArticles(ctx context.Context, ids []uuid.UUID) 
 	ctx, cancel := context.WithTimeout(ctx, requestWindow)
 	defer cancel()
 
-	for _, id := range ids {
-		if _, err := store.client.DelPred(ctx, &dbquery.DelPred{
-			Store:     articleStore,
-			Condition: articleCondition(id),
-		}); err != nil {
-			return fmt.Errorf("delete article vector %s: %w", id, err)
-		}
+	_, err := store.client.DelPred(ctx, &dbquery.DelPred{
+		Store: articleStore, Condition: articleIDsCondition(ids),
+	})
+	if err != nil && !store.articleStoreMissing(ctx) {
+		return fmt.Errorf("delete article vectors: %w", err)
 	}
 	return nil
+}
+
+func articleIDsCondition(ids []uuid.UUID) *predicates.PredicateCondition {
+	values := make([]*metadata.MetadataValue, 0, len(ids))
+	for _, id := range ids {
+		values = append(values, metadataValue(id.String()))
+	}
+	return &predicates.PredicateCondition{
+		Kind: &predicates.PredicateCondition_Value{
+			Value: &predicates.Predicate{
+				Kind: &predicates.Predicate_In{In: &predicates.In{Key: articleIDKey, Values: values}},
+			},
+		},
+	}
 }
 
 func (store *ahnlichStore) SearchArticles(ctx context.Context, text string, limit int) ([]uuid.UUID, error) {
@@ -208,11 +291,14 @@ func (store *ahnlichStore) SearchArticles(ctx context.Context, text string, limi
 		return nil, err
 	}
 	ids := make([]uuid.UUID, 0, len(entries))
+	seen := make(map[uuid.UUID]bool, len(entries))
+	versions := newestHitVersions(entries)
 	for _, entry := range entries {
-		id, err := uuid.Parse(storeValueString(entry.Value, articleIDKey))
-		if err != nil {
+		id, ok := currentHitID(entry, versions)
+		if !ok || seen[id] {
 			continue
 		}
+		seen[id] = true
 		ids = append(ids, id)
 	}
 	return ids, nil
@@ -229,12 +315,13 @@ func (store *ahnlichStore) FindSimilarArticles(ctx context.Context, article Arti
 		span.RecordError(err)
 		return nil, fmt.Errorf("load stored article vector: %w", err)
 	}
-	if len(existing.Entries) == 0 || existing.Entries[0].Key == nil {
+	vector := newestVector(existing.GetEntries())
+	if vector == nil {
 		span.SetAttributes(attribute.String("vector.outcome", "not_indexed"))
 		return nil, ErrNotIndexed
 	}
 	span.SetAttributes(attribute.String("vector.source", "stored"))
-	entries, err := store.closest(ctx, existing.Entries[0].Key.Key, limit+1)
+	entries, err := store.closest(ctx, vector.Key.Key, limit+1)
 	if err != nil {
 		span.SetStatus(codes.Error, "vector_search_failed")
 		span.RecordError(err)
@@ -242,14 +329,17 @@ func (store *ahnlichStore) FindSimilarArticles(ctx context.Context, article Arti
 	}
 	span.SetAttributes(attribute.String("vector.outcome", "success"))
 	neighbors := make([]Neighbor, 0, len(entries))
+	seen := map[uuid.UUID]bool{article.ID: true}
+	versions := newestHitVersions(entries)
 	for _, entry := range entries {
-		id, err := uuid.Parse(storeValueString(entry.Value, articleIDKey))
-		if err != nil || entry.Similarity == nil {
+		id, ok := currentHitID(entry, versions)
+		if !ok || entry.Similarity == nil {
 			continue
 		}
-		if id == article.ID {
+		if seen[id] {
 			continue
 		}
+		seen[id] = true
 		neighbors = append(neighbors, Neighbor{
 			ID:          id,
 			PublishedAt: parsePublishedAt(storeValueString(entry.Value, publishedAtKey)),
@@ -260,6 +350,24 @@ func (store *ahnlichStore) FindSimilarArticles(ctx context.Context, article Arti
 		}
 	}
 	return neighbors, nil
+}
+
+func newestHitVersions(entries []*dbserver.GetSimNEntry) map[string]string {
+	versions := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		id := storeValueString(entry.GetValue(), articleIDKey)
+		version := storeValueString(entry.GetValue(), indexVersionKey)
+		if version > versions[id] {
+			versions[id] = version
+		}
+	}
+	return versions
+}
+
+func currentHitID(entry *dbserver.GetSimNEntry, versions map[string]string) (uuid.UUID, bool) {
+	key := storeValueString(entry.GetValue(), articleIDKey)
+	id, err := uuid.Parse(key)
+	return id, err == nil && versions[key] == storeValueString(entry.GetValue(), indexVersionKey)
 }
 
 // closest asks the index for the nearest entries; cosine keeps scores on the higher-is-closer scale callers threshold against.
@@ -301,13 +409,17 @@ func storeValueString(value *keyval.StoreValue, key string) string {
 }
 
 func articleCondition(articleID uuid.UUID) *predicates.PredicateCondition {
+	return metadataCondition(articleIDKey, articleID.String())
+}
+
+func metadataCondition(key string, value string) *predicates.PredicateCondition {
 	return &predicates.PredicateCondition{
 		Kind: &predicates.PredicateCondition_Value{
 			Value: &predicates.Predicate{
 				Kind: &predicates.Predicate_Equals{
 					Equals: &predicates.Equals{
-						Key:   articleIDKey,
-						Value: metadataValue(articleID.String()),
+						Key:   key,
+						Value: metadataValue(value),
 					},
 				},
 			},

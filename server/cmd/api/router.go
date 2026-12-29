@@ -26,7 +26,6 @@ import (
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/cache"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/circuitbreaker"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/cors"
-	"github.com/Rahmannugar/macro-terminal/server/internal/infra/ratelimit"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/telemetry"
 	"github.com/Rahmannugar/macro-terminal/server/internal/market"
 	marketrepositories "github.com/Rahmannugar/macro-terminal/server/internal/market/repositories"
@@ -86,13 +85,11 @@ func newRouter(
 
 	dependencyCircuits := circuitbreaker.New(redisClient, runtime.Logger())
 	var searcher vector.Searcher
-	if cfg.AI.APIKey != "" && cfg.Ahnlich.DBAddr != "" {
+	if cfg.Ahnlich.AIAddr != "" && cfg.Ahnlich.DBAddr != "" {
 		var err error
-		searcher, err = vector.NewSearcher(
+		searcher, err = vector.NewClient(
 			cfg.Ahnlich.DBAddr,
-			ai.NewEmbedder(ai.WithBackupKey(ai.WithProviderCircuit(ai.WithEmbeddingBudget(telemetry.NewHTTPClient(aiHTTPTimeout),
-				ratelimit.NewEmbeddingBudget(redisClient, cfg.AI.EmbeddingModel, ai.EmbeddingTokenBudget)), dependencyCircuits),
-				cfg.AI.APIKey, cfg.AI.BackupAPIKey), cfg.AI.APIKey, cfg.AI.EmbeddingModel),
+			cfg.Ahnlich.AIAddr,
 			dependencyCircuits,
 		)
 		if err != nil {

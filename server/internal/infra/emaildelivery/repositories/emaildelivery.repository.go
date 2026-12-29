@@ -4,39 +4,51 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/emaildelivery/models"
 	emaildeliverydb "github.com/Rahmannugar/macro-terminal/server/internal/infra/emaildelivery/repositories/generated"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/telemetry"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Repository struct {
+	pool    *pgxpool.Pool
 	queries *emaildeliverydb.Queries
 }
 
 func NewRepository(pool *pgxpool.Pool) *Repository {
-	return &Repository{queries: emaildeliverydb.New(pool)}
+	return &Repository{pool: pool, queries: emaildeliverydb.New(pool)}
 }
 
 func (repository *Repository) ReclaimStaleJobs(ctx context.Context) (int64, error) {
-	reclaimed, err := repository.queries.ReclaimStaleEmailJobs(ctx)
+	reclaimed, err := repository.queries.ReclaimStaleEmailJobs(ctx, joblease.RecoveryGrace.Seconds())
 	if err != nil {
 		return 0, fmt.Errorf("reclaim stale email jobs: %w", err)
+	}
+	if reclaimed > 0 {
+		telemetry.Transition(ctx, "email_delivery", "reclaimed", reclaimed)
 	}
 	return reclaimed, nil
 }
 
-func (repository *Repository) ClaimBatch(ctx context.Context, limit int32) ([]models.ClaimedJob, error) {
-	rows, err := repository.queries.ClaimEmailBatch(ctx, limit)
+func (repository *Repository) ClaimBatch(ctx context.Context, limit int32, timeout time.Duration) ([]models.ClaimedJob, error) {
+	attemptID := uuid.New()
+	rows, err := repository.queries.ClaimEmailBatch(ctx, emaildeliverydb.ClaimEmailBatchParams{
+		ClaimID: attemptID, BatchLimit: limit, LeaseSeconds: joblease.LeaseDuration.Seconds(), TimeoutSeconds: timeout.Seconds(),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("claim email batch: %w", err)
 	}
 	claimed := make([]models.ClaimedJob, 0, len(rows))
 	for _, row := range rows {
+		telemetry.Claimed(ctx, "email_delivery", row.WaitSeconds)
 		claimed = append(claimed, models.ClaimedJob{
 			ID:         row.ID,
+			AttemptID:  attemptID,
 			DeliveryID: row.DeliveryID,
 			Attempts:   row.Attempts,
 		})
@@ -44,33 +56,15 @@ func (repository *Repository) ClaimBatch(ctx context.Context, limit int32) ([]mo
 	return claimed, nil
 }
 
-func (repository *Repository) Complete(ctx context.Context, id uuid.UUID) error {
-	if err := repository.queries.CompleteEmailJob(ctx, id); err != nil {
-		return fmt.Errorf("complete email job: %w", err)
+func (repository *Repository) Heartbeat(ctx context.Context, work models.ClaimedJob) error {
+	rows, err := repository.queries.HeartbeatEmailClaim(ctx, emaildeliverydb.HeartbeatEmailClaimParams{
+		ID: work.ID, ClaimID: work.AttemptID, LeaseSeconds: joblease.LeaseDuration.Seconds(),
+	})
+	if err != nil {
+		return fmt.Errorf("heartbeat email claim: %w", err)
 	}
-	return nil
-}
-
-func (repository *Repository) Fail(
-	ctx context.Context,
-	id uuid.UUID,
-	maxAttempts int32,
-	cause string,
-	retryAfterSeconds float64,
-) error {
-	if err := repository.queries.FailEmailJob(ctx, emaildeliverydb.FailEmailJobParams{
-		ID: id, Attempts: maxAttempts, LastError: &cause, RetryAfterSecs: retryAfterSeconds,
-	}); err != nil {
-		return fmt.Errorf("fail email job: %w", err)
-	}
-	return nil
-}
-
-func (repository *Repository) FailPermanently(ctx context.Context, id uuid.UUID, cause string) error {
-	if err := repository.queries.FailEmailJobPermanently(ctx, emaildeliverydb.FailEmailJobPermanentlyParams{
-		ID: id, LastError: &cause,
-	}); err != nil {
-		return fmt.Errorf("fail email job permanently: %w", err)
+	if rows == 0 {
+		return joblease.ErrLost
 	}
 	return nil
 }
@@ -93,35 +87,81 @@ func (repository *Repository) Delivery(ctx context.Context, id uuid.UUID) (model
 	}, nil
 }
 
-func (repository *Repository) MarkDelivered(ctx context.Context, id uuid.UUID, providerID string) (int64, error) {
-	var providerMessageID *string
+func (repository *Repository) Complete(ctx context.Context, work models.ClaimedJob) error {
+	status, err := complete(ctx, repository.queries, work)
+	return recordResult(ctx, work, status, err)
+}
+
+func complete(ctx context.Context, queries *emaildeliverydb.Queries, work models.ClaimedJob) (string, error) {
+	return queries.CompleteEmailJob(ctx, emaildeliverydb.CompleteEmailJobParams{ID: work.ID, ClaimID: work.AttemptID})
+}
+
+func (repository *Repository) CommitDelivered(ctx context.Context, work models.ClaimedJob, providerID string) error {
+	var messageID *string
 	if providerID != "" {
-		providerMessageID = &providerID
+		messageID = &providerID
 	}
-	rows, err := repository.queries.MarkEmailDeliveryDelivered(ctx, emaildeliverydb.MarkEmailDeliveryDeliveredParams{
-		ID: id, ProviderMessageID: providerMessageID,
+	return repository.finish(ctx, work, complete, func(queries *emaildeliverydb.Queries, _ string) error {
+		_, err := queries.MarkEmailDeliveryDelivered(ctx, emaildeliverydb.MarkEmailDeliveryDeliveredParams{ID: work.DeliveryID, ProviderMessageID: messageID})
+		return err
 	})
-	if err != nil {
-		return 0, fmt.Errorf("mark email delivery delivered: %w", err)
-	}
-	return rows, nil
 }
 
-func (repository *Repository) MarkTerminal(ctx context.Context, id uuid.UUID, status string, cause string) (int64, error) {
-	rows, err := repository.queries.MarkEmailDeliveryTerminal(ctx, emaildeliverydb.MarkEmailDeliveryTerminalParams{
-		ID: id, Status: status, LastError: &cause,
+func (repository *Repository) Fail(ctx context.Context, work models.ClaimedJob, maxAttempts int32, cause string, retryAfterSeconds float64) error {
+	return repository.finish(ctx, work, func(ctx context.Context, queries *emaildeliverydb.Queries, work models.ClaimedJob) (string, error) {
+		return queries.FailEmailJob(ctx, emaildeliverydb.FailEmailJobParams{
+			ID: work.ID, ClaimID: work.AttemptID, MaxAttempts: maxAttempts, LastError: &cause, RetryAfterSecs: retryAfterSeconds,
+		})
+	}, func(queries *emaildeliverydb.Queries, status string) error {
+		if status == "failed" {
+			return markTerminal(ctx, queries, work.DeliveryID, "failed", cause)
+		}
+		return queries.NoteEmailDeliveryError(ctx, emaildeliverydb.NoteEmailDeliveryErrorParams{ID: work.DeliveryID, LastError: &cause})
 	})
-	if err != nil {
-		return 0, fmt.Errorf("mark email delivery terminal: %w", err)
-	}
-	return rows, nil
 }
 
-func (repository *Repository) NoteError(ctx context.Context, id uuid.UUID, cause string) error {
-	if err := repository.queries.NoteEmailDeliveryError(ctx, emaildeliverydb.NoteEmailDeliveryErrorParams{
-		ID: id, LastError: &cause,
-	}); err != nil {
-		return fmt.Errorf("note email delivery error: %w", err)
+func (repository *Repository) FailPermanently(ctx context.Context, work models.ClaimedJob, deliveryStatus, cause string) error {
+	return repository.finish(ctx, work, func(ctx context.Context, queries *emaildeliverydb.Queries, work models.ClaimedJob) (string, error) {
+		return queries.FailEmailJobPermanently(ctx, emaildeliverydb.FailEmailJobPermanentlyParams{ID: work.ID, ClaimID: work.AttemptID, LastError: &cause})
+	}, func(queries *emaildeliverydb.Queries, _ string) error {
+		return markTerminal(ctx, queries, work.DeliveryID, deliveryStatus, cause)
+	})
+}
+
+func markTerminal(ctx context.Context, queries *emaildeliverydb.Queries, id uuid.UUID, status, cause string) error {
+	_, err := queries.MarkEmailDeliveryTerminal(ctx, emaildeliverydb.MarkEmailDeliveryTerminalParams{ID: id, Status: status, LastError: &cause})
+	return err
+}
+
+func (repository *Repository) finish(
+	ctx context.Context,
+	work models.ClaimedJob,
+	transition func(context.Context, *emaildeliverydb.Queries, models.ClaimedJob) (string, error),
+	updateDelivery func(*emaildeliverydb.Queries, string) error,
+) error {
+	var status string
+	err := pgx.BeginFunc(ctx, repository.pool, func(tx pgx.Tx) error {
+		queries := repository.queries.WithTx(tx)
+		var err error
+		status, err = transition(ctx, queries, work)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return joblease.ErrLost
+			}
+			return err
+		}
+		return updateDelivery(queries, status)
+	})
+	return recordResult(ctx, work, status, err)
+}
+
+func recordResult(ctx context.Context, work models.ClaimedJob, status string, err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return joblease.ErrLost
 	}
+	if err != nil {
+		return fmt.Errorf("checkpoint email delivery: %w", err)
+	}
+	telemetry.JobResult(ctx, "email_delivery", status, work.ID)
 	return nil
 }

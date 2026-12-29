@@ -8,6 +8,7 @@ import (
 
 type ClaimedJob struct {
 	ID         uuid.UUID
+	AttemptID  uuid.UUID
 	DeliveryID uuid.UUID
 	Attempts   int32
 }

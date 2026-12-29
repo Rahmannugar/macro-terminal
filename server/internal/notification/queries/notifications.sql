@@ -44,12 +44,14 @@ LIMIT $1;
 
 -- name: ReclaimStaleNotificationJobs :execrows
 UPDATE outbox
-SET status     = 'pending',
+SET status = 'pending',
     available_at = now(),
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
 WHERE type = 'asset_notification'
   AND status = 'processing'
-  AND updated_at < now() - interval '10 minutes';
+  AND ((attempt_id IS NULL AND updated_at < now() - interval '10 minutes')
+       OR LEAST(lease_until, execution_deadline) + make_interval(secs => sqlc.arg(grace_seconds)::double precision) <= clock_timestamp());
 
 -- name: ClaimNotificationBatch :many
 WITH due AS (
@@ -59,49 +61,78 @@ WITH due AS (
       AND status = 'pending'
       AND available_at <= now()
     ORDER BY available_at, id
-    LIMIT $1
+    LIMIT sqlc.arg(batch_limit)
     FOR UPDATE SKIP LOCKED
 )
 UPDATE outbox
 SET status     = 'processing',
     attempts   = outbox.attempts + 1,
+    attempt_id = sqlc.arg(claim_id)::uuid,
+    lease_until = clock_timestamp() + make_interval(secs => sqlc.arg(lease_seconds)::double precision),
+    execution_deadline = clock_timestamp() + make_interval(secs => sqlc.arg(timeout_seconds)::double precision),
     updated_at = now()
 FROM due
 WHERE outbox.id = due.id
 RETURNING outbox.id,
           (outbox.payload->>'subject_type')::text AS subject_type,
           (outbox.payload->>'subject_id')::uuid AS subject_id,
-          outbox.attempts;
+          outbox.attempts,
+          EXTRACT(EPOCH FROM (now() - outbox.available_at))::float8 AS wait_seconds;
 
--- name: CompleteNotificationJob :exec
+-- name: HeartbeatNotificationClaim :execrows
+UPDATE outbox
+SET lease_until = clock_timestamp() + make_interval(secs => sqlc.arg(lease_seconds)::double precision)
+WHERE type = 'asset_notification'
+  AND status = 'processing'
+  AND id = sqlc.arg(id) AND attempt_id = sqlc.arg(claim_id)::uuid
+  AND outbox_claim_current(attempt_id, sqlc.arg(claim_id)::uuid, lease_until, execution_deadline);
+
+-- name: CompleteNotificationJob :one
 UPDATE outbox
 SET status     = 'done',
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
-WHERE id = $1
-  AND status = 'processing';
+WHERE id = sqlc.arg(id)
+  AND type = 'asset_notification' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, sqlc.arg(claim_id)::uuid, lease_until, execution_deadline)
+RETURNING status;
 
--- name: FailNotificationJob :exec
+-- name: FailNotificationJob :one
 UPDATE outbox
-SET status = CASE
-                 WHEN attempts >= $2 THEN 'failed'
+SET deferred = false, status = CASE
+                 WHEN attempts >= sqlc.arg(max_attempts) THEN 'failed'
                  ELSE 'pending'
     END,
     available_at = CASE
-                       WHEN attempts >= $2 THEN available_at
+                       WHEN attempts >= sqlc.arg(max_attempts) THEN available_at
                        ELSE now() + make_interval(secs => LEAST(30 * power(2, attempts - 1), 3600))
         END,
-    last_error   = $3,
+    last_error   = sqlc.narg(last_error),
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at   = now()
-WHERE id = $1
-  AND status = 'processing';
+WHERE id = sqlc.arg(id)
+  AND type = 'asset_notification' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, sqlc.arg(claim_id)::uuid, lease_until, execution_deadline)
+RETURNING status;
 
--- name: FailNotificationJobPermanently :exec
+-- name: FailNotificationJobPermanently :one
 UPDATE outbox
 SET status     = 'failed',
-    last_error = $2,
+    last_error = sqlc.narg(last_error),
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
-WHERE id = $1
-  AND status = 'processing';
+WHERE id = sqlc.arg(id)
+  AND type = 'asset_notification' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, sqlc.arg(claim_id)::uuid, lease_until, execution_deadline)
+RETURNING status;
+
+-- name: LockNotificationClaim :one
+SELECT id
+FROM outbox
+WHERE id = sqlc.arg(id)
+  AND type = 'asset_notification' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, sqlc.arg(claim_id)::uuid, lease_until, execution_deadline)
+FOR UPDATE;
 
 -- name: GetNotificationSubjectForArticle :one
 SELECT id, title
@@ -116,52 +147,70 @@ WHERE event.id = $1;
 
 -- Fan-out targets alert opt-ins whose channel is enabled.
 
--- name: FanOutArticleNotifications :execrows
+-- name: FanOutArticleNotifications :one
 WITH affected AS (
-    SELECT id
-    FROM entity_pairs
-    WHERE base_entity_id IN (SELECT entity_id FROM article_entities WHERE article_id = $1)
-       OR quote_entity_id IN (SELECT entity_id FROM article_entities WHERE article_id = $1)
+    SELECT pair.id
+    FROM entity_pairs AS pair
+    WHERE pair.base_entity_id IN (SELECT link.entity_id FROM article_entities AS link WHERE link.article_id = sqlc.arg(subject_id)::uuid)
+       OR pair.quote_entity_id IN (SELECT link.entity_id FROM article_entities AS link WHERE link.article_id = sqlc.arg(subject_id)::uuid)
+),
+recipients AS (
+    SELECT alert.user_id, alert.type, alert.entity_pair_id, alert.channel
+    FROM user_alerts AS alert
+    JOIN user_notification_channels AS configured
+      ON configured.user_id = alert.user_id
+     AND configured.channel = alert.channel
+    WHERE alert.type = 'new_article'
+      AND alert.channel IN ('in-app', 'discord', 'slack')
+      AND alert.entity_pair_id IN (SELECT id FROM affected)
+),
+inserted AS (
+    INSERT INTO notifications (id, user_id, type, entity_pair_id, subject_type, subject_id, channel, title)
+    SELECT gen_random_uuid(),
+           alert.user_id,
+           alert.type,
+           alert.entity_pair_id,
+           'article',
+           sqlc.arg(subject_id)::uuid,
+           alert.channel,
+           sqlc.arg(title)::text
+    FROM recipients AS alert
+    ON CONFLICT (user_id, type, entity_pair_id, subject_type, subject_id, channel) DO NOTHING
+    RETURNING 1
 )
-INSERT INTO notifications (id, user_id, type, entity_pair_id, subject_type, subject_id, channel, title)
-SELECT gen_random_uuid(),
-       alert.user_id,
-       alert.type,
-       alert.entity_pair_id,
-       'article',
-       $1,
-       alert.channel,
-       $2
-FROM user_alerts AS alert
-JOIN user_notification_channels AS configured
-  ON configured.user_id = alert.user_id
- AND configured.channel = alert.channel
-WHERE alert.type = 'new_article'
-  AND alert.channel IN ('in-app', 'discord', 'slack')
-  AND alert.entity_pair_id IN (SELECT id FROM affected)
-ON CONFLICT DO NOTHING;
+SELECT (SELECT count(*) FROM inserted) AS created,
+       (SELECT count(*) FROM recipients) AS eligible;
 
--- name: FanOutCalendarEventNotifications :execrows
+-- name: FanOutCalendarEventNotifications :one
 WITH affected AS (
-    SELECT id
-    FROM entity_pairs
-    WHERE base_entity_id IN (SELECT entity_id FROM calendar_event_entities WHERE calendar_event_id = $1)
-       OR quote_entity_id IN (SELECT entity_id FROM calendar_event_entities WHERE calendar_event_id = $1)
+    SELECT pair.id
+    FROM entity_pairs AS pair
+    WHERE pair.base_entity_id IN (SELECT link.entity_id FROM calendar_event_entities AS link WHERE link.calendar_event_id = sqlc.arg(subject_id)::uuid)
+       OR pair.quote_entity_id IN (SELECT link.entity_id FROM calendar_event_entities AS link WHERE link.calendar_event_id = sqlc.arg(subject_id)::uuid)
+),
+recipients AS (
+    SELECT alert.user_id, alert.type, alert.entity_pair_id, alert.channel
+    FROM user_alerts AS alert
+    JOIN user_notification_channels AS configured
+      ON configured.user_id = alert.user_id
+     AND configured.channel = alert.channel
+    WHERE alert.type = 'new_calendar_event'
+      AND alert.channel IN ('in-app', 'discord', 'slack')
+      AND alert.entity_pair_id IN (SELECT id FROM affected)
+),
+inserted AS (
+    INSERT INTO notifications (id, user_id, type, entity_pair_id, subject_type, subject_id, channel, title)
+    SELECT gen_random_uuid(),
+           alert.user_id,
+           alert.type,
+           alert.entity_pair_id,
+           'calendar_event',
+           sqlc.arg(subject_id)::uuid,
+           alert.channel,
+           sqlc.arg(title)::text
+    FROM recipients AS alert
+    ON CONFLICT (user_id, type, entity_pair_id, subject_type, subject_id, channel) DO NOTHING
+    RETURNING 1
 )
-INSERT INTO notifications (id, user_id, type, entity_pair_id, subject_type, subject_id, channel, title)
-SELECT gen_random_uuid(),
-       alert.user_id,
-       alert.type,
-       alert.entity_pair_id,
-       'calendar_event',
-       $1,
-       alert.channel,
-       $2
-FROM user_alerts AS alert
-JOIN user_notification_channels AS configured
-  ON configured.user_id = alert.user_id
- AND configured.channel = alert.channel
-WHERE alert.type = 'new_calendar_event'
-  AND alert.channel IN ('in-app', 'discord', 'slack')
-  AND alert.entity_pair_id IN (SELECT id FROM affected)
-ON CONFLICT DO NOTHING;
+SELECT (SELECT count(*) FROM inserted) AS created,
+       (SELECT count(*) FROM recipients) AS eligible;

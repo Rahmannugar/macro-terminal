@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +31,7 @@ type fakeRepository struct {
 	claimCalls int
 	targets    map[uuid.UUID]models.ContentTarget
 	targetErr  error
+	sufficient bool
 	stored     map[uuid.UUID]string
 	storeErr   error
 	completed  []uuid.UUID
@@ -52,6 +54,71 @@ func TestOpenPublisherCircuitDefersWithoutFailingJob(t *testing.T) {
 	}
 }
 
+func TestCycleReconcilesSufficientContentBeforeFetching(t *testing.T) {
+	work := models.ClaimedJob{ID: uuid.New(), ArticleID: uuid.New(), Attempts: 2}
+	repository := &fakeRepository{claimed: []models.ClaimedJob{work}, sufficient: true}
+	fetcher := &fakeFetcher{}
+	if err := NewJob(repository, fetcher, testLogger()).cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fetcher.seen) != 0 || len(repository.stored) != 0 || len(repository.completed) != 1 || repository.completed[0] != work.ID {
+		t.Fatal("hydration did not complete using the stored body")
+	}
+}
+
+func TestCycleRefillsAnAvailableFetchSlot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	repository := &slotRepository{fakeRepository: fakeRepository{targets: make(map[uuid.UUID]models.ContentTarget)}}
+	for range 3 {
+		target := configuredTarget(".body")
+		repository.targets[target.ArticleID] = target
+		repository.claimed = append(repository.claimed, models.ClaimedJob{ID: uuid.New(), ArticleID: target.ArticleID, Attempts: 1})
+	}
+	fetcher := &slotFetcher{thirdStarted: make(chan struct{}), release: make(chan struct{})}
+	job := NewJob(repository, fetcher, testLogger())
+	job.Limits.Claim = 3
+	job.Limits.Hydration = 2
+	done := make(chan error, 1)
+	go func() { done <- job.cycle(ctx) }()
+	select {
+	case <-fetcher.thirdStarted:
+		close(fetcher.release)
+	case <-ctx.Done():
+		<-done
+		t.Fatal("third fetch waited for the first fetch to finish")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+type slotRepository struct{ fakeRepository }
+
+func (*slotRepository) CommitContent(context.Context, models.ClaimedJob, string) (int64, error) {
+	return 1, nil
+}
+
+type slotFetcher struct {
+	calls        atomic.Int32
+	thirdStarted chan struct{}
+	release      chan struct{}
+}
+
+func (fetcher *slotFetcher) FetchArticle(ctx context.Context, _ sourcemodels.SourceConfigurationWithSource) (ingestion.Result, error) {
+	switch fetcher.calls.Add(1) {
+	case 1:
+		select {
+		case <-fetcher.release:
+		case <-ctx.Done():
+			return ingestion.Result{}, ctx.Err()
+		}
+	case 3:
+		close(fetcher.thirdStarted)
+	}
+	return ingestion.Result{Body: []byte(`<html><body><div class="body"><p>Complete article text.</p></div></body></html>`)}, nil
+}
+
 func (repository *fakeRepository) EnqueueMissingContentJobs(context.Context, int32) (int64, error) {
 	return 0, nil
 }
@@ -60,28 +127,37 @@ func (repository *fakeRepository) ReclaimStaleContentJobs(context.Context) (int6
 	return 0, nil
 }
 
-func (repository *fakeRepository) ClaimBatch(context.Context, int32) ([]models.ClaimedJob, error) {
+func (repository *fakeRepository) ClaimBatch(_ context.Context, limit int32, _ time.Duration) ([]models.ClaimedJob, error) {
 	repository.claimCalls++
-	return repository.claimed, nil
+	count := min(len(repository.claimed), int(limit))
+	claimed := repository.claimed[:count]
+	repository.claimed = repository.claimed[count:]
+	return claimed, nil
 }
 
-func (repository *fakeRepository) Complete(_ context.Context, id uuid.UUID) error {
-	repository.completed = append(repository.completed, id)
+func (*fakeRepository) Heartbeat(context.Context, models.ClaimedJob) error { return nil }
+
+func (repository *fakeRepository) ContentIsSufficient(context.Context, uuid.UUID) (bool, error) {
+	return repository.sufficient, nil
+}
+
+func (repository *fakeRepository) Complete(_ context.Context, work models.ClaimedJob) error {
+	repository.completed = append(repository.completed, work.ID)
 	return nil
 }
 
-func (repository *fakeRepository) Fail(_ context.Context, id uuid.UUID, maxAttempts int32, cause string) error {
-	repository.failures = append(repository.failures, failureRecord{id: id, maxAttempts: maxAttempts, cause: cause})
+func (repository *fakeRepository) Fail(_ context.Context, work models.ClaimedJob, maxAttempts int32, cause string) error {
+	repository.failures = append(repository.failures, failureRecord{id: work.ID, maxAttempts: maxAttempts, cause: cause})
 	return nil
 }
 
-func (repository *fakeRepository) FailPermanently(_ context.Context, id uuid.UUID, cause string) error {
-	repository.permanents = append(repository.permanents, failureRecord{id: id, cause: cause})
+func (repository *fakeRepository) FailPermanently(_ context.Context, work models.ClaimedJob, cause string) error {
+	repository.permanents = append(repository.permanents, failureRecord{id: work.ID, cause: cause})
 	return nil
 }
 
-func (repository *fakeRepository) Defer(_ context.Context, id uuid.UUID, _ time.Duration, cause string) error {
-	repository.deferred = append(repository.deferred, failureRecord{id: id, cause: cause})
+func (repository *fakeRepository) Defer(_ context.Context, work models.ClaimedJob, _ time.Duration, cause string) error {
+	repository.deferred = append(repository.deferred, failureRecord{id: work.ID, cause: cause})
 	return nil
 }
 
@@ -96,14 +172,15 @@ func (repository *fakeRepository) ContentTarget(_ context.Context, id uuid.UUID)
 	return target, nil
 }
 
-func (repository *fakeRepository) StoreContent(_ context.Context, id uuid.UUID, content string) (int64, error) {
+func (repository *fakeRepository) CommitContent(_ context.Context, work models.ClaimedJob, content string) (int64, error) {
 	if repository.storeErr != nil {
 		return 0, repository.storeErr
 	}
 	if repository.stored == nil {
 		repository.stored = map[uuid.UUID]string{}
 	}
-	repository.stored[id] = content
+	repository.stored[work.ArticleID] = content
+	repository.completed = append(repository.completed, work.ID)
 	return 1, nil
 }
 
@@ -441,5 +518,20 @@ func TestRunStopsAfterCancellation(t *testing.T) {
 	cancel()
 	if err := NewJob(&fakeRepository{}, &fakeFetcher{}, testLogger()).Run(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run error = %v, want context.Canceled", err)
+	}
+}
+
+func TestPublisherPauseTerminalOutcomes(t *testing.T) {
+	for _, tc := range []struct {
+		reason    string
+		deferrals int32
+	}{{"publisher_access_blocked", 0}, {"publisher_throttled", maxAttempts - 1}} {
+		work := models.ClaimedJob{ID: uuid.New(), ArticleID: uuid.New(), Attempts: 1, Deferrals: tc.deferrals}
+		repository := &fakeRepository{}
+		stats := cycleStats{}
+		err := NewJob(repository, &fakeFetcher{}, testLogger()).backoff(t.Context(), work, &stats, &circuitbreaker.PauseError{Reason: tc.reason, After: time.Minute})
+		if err != nil || stats.failedPermanent != 1 || len(repository.permanents) != 1 || len(repository.deferred) != 0 {
+			t.Fatalf("pause %s: %+v err=%v", tc.reason, stats, err)
+		}
 	}
 }

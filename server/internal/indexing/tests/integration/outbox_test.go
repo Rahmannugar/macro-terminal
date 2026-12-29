@@ -3,12 +3,14 @@
 package integration_test
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/Rahmannugar/macro-terminal/server/internal/common/ids"
 	"github.com/Rahmannugar/macro-terminal/server/internal/indexing/repositories"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/database/testdb"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
 	sourcemodels "github.com/Rahmannugar/macro-terminal/server/internal/sources/models"
 	sourcerepositories "github.com/Rahmannugar/macro-terminal/server/internal/sources/repositories"
 	"github.com/google/uuid"
@@ -45,17 +47,18 @@ func TestIndexingOutboxLifecycle(t *testing.T) {
 		t.Fatalf("repeat enqueue = %d, want 0", queued)
 	}
 
-	claimed, err := repository.ClaimBatch(t.Context(), 16)
+	claimed, err := repository.ClaimBatch(t.Context(), 16, time.Minute)
 	if err != nil {
 		t.Fatalf("claim batch: %v", err)
 	}
 	if len(claimed) != 1 || claimed[0].ArticleID != enriched || claimed[0].Attempts != 1 {
 		t.Fatalf("claimed = %+v, want the enriched article on attempt 1", claimed)
 	}
+	initial := claimed[0]
 	if got := outboxCount(t, pool, "status = 'processing'"); got != 1 {
 		t.Fatalf("processing rows = %d, want 1", got)
 	}
-	if err := repository.Defer(t.Context(), claimed[0].ID, 2*time.Minute, "local budget"); err != nil {
+	if err := repository.Defer(t.Context(), claimed[0], 2*time.Minute, "local budget"); err != nil {
 		t.Fatal(err)
 	}
 	status, attempts, _, availableAt := outboxRow(t, pool, claimed[0].ID)
@@ -65,12 +68,21 @@ func TestIndexingOutboxLifecycle(t *testing.T) {
 	if _, err := pool.Exec(t.Context(), `UPDATE outbox SET available_at=now() WHERE id=$1`, claimed[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	claimed, err = repository.ClaimBatch(t.Context(), 16)
+	claimed, err = repository.ClaimBatch(t.Context(), 16, time.Minute)
 	if err != nil || len(claimed) != 1 || claimed[0].Attempts != 1 {
 		t.Fatalf("reclaim after deferral=%v error=%v", claimed, err)
 	}
+	if claimed[0].AttemptID == initial.AttemptID || !claimed[0].StartedAt.After(initial.StartedAt) {
+		t.Fatal("the replacement must have a new attempt ID and start time")
+	}
+	if err := repository.Complete(t.Context(), initial); !errors.Is(err, joblease.ErrLost) {
+		t.Fatalf("superseded completion = %v", err)
+	}
+	if err := repository.Heartbeat(t.Context(), claimed[0].AttemptID); err != nil {
+		t.Fatalf("heartbeat replacement: %v", err)
+	}
 
-	if err := repository.Complete(t.Context(), claimed[0].ID); err != nil {
+	if err := repository.Complete(t.Context(), claimed[0]); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
 	if got := outboxCount(t, pool, "status = 'done'"); got != 1 {
@@ -94,14 +106,14 @@ func TestIndexingOutboxLifecycle(t *testing.T) {
 	if queued != 1 {
 		t.Fatalf("enqueue = %d, want 1 for the second enriched article", queued)
 	}
-	claimed, err = repository.ClaimBatch(t.Context(), 16)
+	claimed, err = repository.ClaimBatch(t.Context(), 16, time.Minute)
 	if err != nil {
 		t.Fatalf("claim the second article: %v", err)
 	}
 	if len(claimed) != 1 {
 		t.Fatalf("claimed = %d, want 1", len(claimed))
 	}
-	if err := repository.Fail(t.Context(), claimed[0].ID, 8, "indexer unavailable"); err != nil {
+	if err := repository.Fail(t.Context(), claimed[0], 8, "indexer unavailable"); err != nil {
 		t.Fatalf("fail: %v", err)
 	}
 	status, attempts, lastError, availableAt := outboxRow(t, pool, claimed[0].ID)
@@ -113,7 +125,7 @@ func TestIndexingOutboxLifecycle(t *testing.T) {
 		t.Fatalf("available_at = %s, want backoff into the future", availableAt)
 	}
 
-	claimed, err = repository.ClaimBatch(t.Context(), 16)
+	claimed, err = repository.ClaimBatch(t.Context(), 16, time.Minute)
 	if err != nil {
 		t.Fatalf("claim while backing off: %v", err)
 	}
@@ -139,14 +151,14 @@ func TestIndexingOutboxLifecycle(t *testing.T) {
 		claimedID(t, pool, failing)); err != nil {
 		t.Fatalf("prime the attempt budget: %v", err)
 	}
-	claimed, err = repository.ClaimBatch(t.Context(), 16)
+	claimed, err = repository.ClaimBatch(t.Context(), 16, time.Minute)
 	if err != nil {
 		t.Fatalf("claim final attempt: %v", err)
 	}
 	if len(claimed) != 1 || claimed[0].Attempts != 8 {
 		t.Fatalf("claimed = %+v, want one row on attempt 8", claimed)
 	}
-	if err := repository.Fail(t.Context(), claimed[0].ID, 8, "exhausted"); err != nil {
+	if err := repository.Fail(t.Context(), claimed[0], 8, "exhausted"); err != nil {
 		t.Fatalf("fail final attempt: %v", err)
 	}
 	status, attempts, _, _ = outboxRow(t, pool, claimed[0].ID)
@@ -160,7 +172,7 @@ func TestIndexingOutboxLifecycle(t *testing.T) {
 		orphanID, uuid.New().String()); err != nil {
 		t.Fatalf("insert orphan payload: %v", err)
 	}
-	claimed, err = repository.ClaimBatch(t.Context(), 16)
+	claimed, err = repository.ClaimBatch(t.Context(), 16, time.Minute)
 	if err != nil {
 		t.Fatalf("claim orphan: %v", err)
 	}
@@ -170,7 +182,7 @@ func TestIndexingOutboxLifecycle(t *testing.T) {
 	if _, err := repository.Article(t.Context(), claimed[0].ArticleID); err == nil {
 		t.Fatal("Article succeeded for a missing article, want an error")
 	}
-	if err := repository.FailPermanently(t.Context(), claimed[0].ID, "article not found"); err != nil {
+	if err := repository.FailPermanently(t.Context(), claimed[0], "article not found"); err != nil {
 		t.Fatalf("fail permanently: %v", err)
 	}
 	status, _, lastError, _ = outboxRow(t, pool, orphanID)
@@ -202,6 +214,27 @@ func TestIndexingOutboxLifecycle(t *testing.T) {
 	}
 	if article.Title != "Fed holds rates steady" || article.Content == "" || article.PublishedAt == nil {
 		t.Fatalf("article = %+v, want the seeded title, content, and publish date", article)
+	}
+
+	if _, err := pool.Exec(t.Context(), `DELETE FROM outbox WHERE type = 'article_index' AND payload->>'article_id' = $1::text`, enriched.String()); err != nil {
+		t.Fatalf("remove old index job: %v", err)
+	}
+	var cursor uuid.UUID
+	rebuilt := make(map[uuid.UUID]bool)
+	for range 2 {
+		page, err := repository.ArticlesForRebuild(t.Context(), cursor, 1)
+		if err != nil || len(page) != 1 {
+			t.Fatalf("rebuild page = %+v, error = %v, want one enriched article", page, err)
+		}
+		cursor = page[0].ID
+		rebuilt[cursor] = true
+	}
+	if !rebuilt[enriched] || !rebuilt[failing] {
+		t.Fatalf("rebuild IDs = %v, want both enriched articles", rebuilt)
+	}
+	page, err := repository.ArticlesForRebuild(t.Context(), cursor, 1)
+	if err != nil || len(page) != 0 {
+		t.Fatalf("last rebuild page = %+v, error = %v, want no more enriched articles", page, err)
 	}
 }
 
@@ -271,4 +304,21 @@ func testID(t *testing.T) uuid.UUID {
 		t.Fatalf("generate ID: %v", err)
 	}
 	return id
+}
+
+func TestReleaseOnlyGeminiEmbeddingPauses(t *testing.T) {
+	pool := testdb.OpenMigratedDatabase(t)
+	repo := repositories.NewOutboxRepository(pool)
+	_, err := pool.Exec(t.Context(), `INSERT INTO outbox(id,type,payload,available_at,last_error,deferred)
+ VALUES (gen_random_uuid(),'article_index','{}',now()+interval '1 hour','embed articles: provider deferred: provider_daily_quota',true),
+ (gen_random_uuid(),'article_index','{}',now()+interval '1 hour','dependency paused: ahnlich:db',true),
+ (gen_random_uuid(),'article_enrichment','{}',now()+interval '1 hour','provider deferred: provider_daily_quota',true)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int64{1, 0} {
+		if n, err := repo.ReleaseEmbeddingPauses(t.Context()); err != nil || n != want {
+			t.Fatalf("released=%d want=%d err=%v", n, want, err)
+		}
+	}
 }

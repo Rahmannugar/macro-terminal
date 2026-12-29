@@ -3,11 +3,14 @@
 package integration_test
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/Rahmannugar/macro-terminal/server/internal/common/ids"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/database/testdb"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
+	"github.com/Rahmannugar/macro-terminal/server/internal/retention"
 	"github.com/Rahmannugar/macro-terminal/server/internal/retention/repositories"
 	sourcemodels "github.com/Rahmannugar/macro-terminal/server/internal/sources/models"
 	sourcerepositories "github.com/Rahmannugar/macro-terminal/server/internal/sources/repositories"
@@ -258,4 +261,92 @@ func testID(t *testing.T) uuid.UUID {
 		t.Fatalf("generate ID: %v", err)
 	}
 	return id
+}
+
+func TestRetentionStepRecovery(t *testing.T) {
+	pool := testdb.OpenMigratedDatabase(t)
+	ctx := t.Context()
+	repository := repositories.NewRepository(pool)
+	source, err := sourcerepositories.NewSourceRepository(pool).UpsertSource(ctx, sourcemodels.Source{
+		ID: testID(t), Name: "Retention Recovery Test", Type: "news",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired := seedArticle(t, pool, source.ID, "https://example.test/recovery-expired", "-200 days")
+	refreshed := seedArticle(t, pool, source.ID, "https://example.test/recovery-refreshed", "-210 days")
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	cutoff := now.AddDate(0, 0, -183)
+	const timeout = 2 * time.Minute
+	claim := func(kind retention.Kind, at, threshold time.Time, startNow, want bool) retention.Claim {
+		t.Helper()
+		work, claimed, err := repository.ClaimRetentionStep(ctx, kind, at, threshold, at.Add(-24*time.Hour), startNow, timeout)
+		if err != nil || claimed != want {
+			t.Fatalf("claim %s = %v, want %v, error = %v", kind, claimed, want, err)
+		}
+		return work
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := claim(retention.Articles, now, cutoff, false, true)
+	claim(retention.Articles, now, cutoff, true, false)
+	if err := repository.RenewRetentionStep(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+
+	// History is independent of the article lease and vector service.
+	agedDone := insertOutbox(t, pool, "article_index", "done", "-30 days")
+	history := claim(retention.DoneOutbox, now, now.AddDate(0, 0, -14), false, true)
+	exec("UPDATE retention_runs SET execution_deadline = clock_timestamp() - interval '1 second' WHERE kind = 'done_outbox'")
+	claim(retention.DoneOutbox, now, history.Cutoff, false, false)
+	exec("UPDATE retention_runs SET execution_deadline = clock_timestamp() - interval '20 seconds' WHERE kind = 'done_outbox'")
+	recoveredHistory := claim(retention.DoneOutbox, now, history.Cutoff, false, true)
+	if count, err := repository.CompleteRetentionStep(ctx, history, nil); !errors.Is(err, joblease.ErrLost) || count != 0 {
+		t.Fatalf("superseded history completion = %d, %v", count, err)
+	}
+	if !exists(t, pool, "outbox", "id = $1", agedDone) {
+		t.Fatal("superseded attempt committed history deletion")
+	}
+	if count, err := repository.CompleteRetentionStep(ctx, recoveredHistory, nil); err != nil || count != 1 {
+		t.Fatalf("recovered history completion = %d, %v", count, err)
+	}
+	claim(retention.DoneOutbox, now.Add(time.Minute), history.Cutoff, false, false)
+	claim(retention.DoneOutbox, now.Add(24*time.Hour), history.Cutoff, false, true)
+
+	exec("UPDATE retention_runs SET lease_until = clock_timestamp() - interval '1 second' WHERE kind = 'articles'")
+	claim(retention.Articles, now, cutoff, false, false)
+	exec("UPDATE retention_runs SET lease_until = clock_timestamp() - interval '20 seconds' WHERE kind = 'articles'")
+	current := claim(retention.Articles, now.Add(time.Minute), cutoff.Add(time.Minute), false, true)
+	if !current.Reclaimed || !current.Cutoff.Equal(cutoff) {
+		t.Fatalf("recovered work = %+v, want original cutoff %v", current, cutoff)
+	}
+	if err := repository.RenewRetentionStep(ctx, old); !errors.Is(err, joblease.ErrLost) {
+		t.Fatalf("superseded heartbeat = %v", err)
+	}
+	if count, err := repository.CompleteRetentionStep(ctx, old, []uuid.UUID{expired}); !errors.Is(err, joblease.ErrLost) || count != 0 {
+		t.Fatalf("superseded article completion = %d, %v", count, err)
+	}
+	if !exists(t, pool, "articles", "id = $1", expired) {
+		t.Fatal("superseded attempt committed article deletion")
+	}
+	exec("UPDATE articles SET published_at = $1 WHERE id = $2", now, refreshed)
+	if count, err := repository.CompleteRetentionStep(ctx, current, []uuid.UUID{expired, refreshed}); err != nil || count != 1 {
+		t.Fatalf("current article completion = %d, %v", count, err)
+	}
+	if exists(t, pool, "articles", "id = $1", expired) || !exists(t, pool, "articles", "id = $1", refreshed) {
+		t.Fatal("committed cleanup did not preserve the refreshed article")
+	}
+
+	next := claim(retention.Articles, now.Add(time.Minute), cutoff, false, true)
+	if next.Reclaimed || next.AttemptID == current.AttemptID || !next.Cutoff.Equal(cutoff) {
+		t.Fatalf("next batch claim = %+v", next)
+	}
+	if count, err := repository.CompleteRetentionStep(ctx, next, nil); err != nil || count != 0 {
+		t.Fatalf("empty batch completion = %d, %v", count, err)
+	}
+	claim(retention.Articles, now.Add(time.Minute), cutoff, false, false)
 }

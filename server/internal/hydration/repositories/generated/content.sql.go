@@ -20,28 +20,46 @@ WITH due AS (
       AND status = 'pending'
       AND available_at <= now()
     ORDER BY available_at, id
-    LIMIT $1
+    LIMIT $4
     FOR UPDATE SKIP LOCKED
 )
 UPDATE outbox
 SET status     = 'processing',
     attempts   = outbox.attempts + 1,
+    attempt_id = $1::uuid,
+    lease_until = clock_timestamp() + make_interval(secs => $2::double precision),
+    execution_deadline = clock_timestamp() + make_interval(secs => $3::double precision),
     updated_at = now()
 FROM due
 WHERE outbox.id = due.id
 RETURNING outbox.id,
           (outbox.payload->>'article_id')::uuid AS article_id,
-          outbox.attempts
+          outbox.attempts, outbox.deferrals,
+          EXTRACT(EPOCH FROM (now() - outbox.available_at))::float8 AS wait_seconds
 `
 
-type ClaimContentBatchRow struct {
-	ID        uuid.UUID
-	ArticleID uuid.UUID
-	Attempts  int32
+type ClaimContentBatchParams struct {
+	ClaimID        uuid.UUID
+	LeaseSeconds   float64
+	TimeoutSeconds float64
+	BatchLimit     int32
 }
 
-func (q *Queries) ClaimContentBatch(ctx context.Context, limit int32) ([]ClaimContentBatchRow, error) {
-	rows, err := q.db.Query(ctx, claimContentBatch, limit)
+type ClaimContentBatchRow struct {
+	ID          uuid.UUID
+	ArticleID   uuid.UUID
+	Attempts    int32
+	Deferrals   int32
+	WaitSeconds float64
+}
+
+func (q *Queries) ClaimContentBatch(ctx context.Context, arg ClaimContentBatchParams) ([]ClaimContentBatchRow, error) {
+	rows, err := q.db.Query(ctx, claimContentBatch,
+		arg.ClaimID,
+		arg.LeaseSeconds,
+		arg.TimeoutSeconds,
+		arg.BatchLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -49,7 +67,13 @@ func (q *Queries) ClaimContentBatch(ctx context.Context, limit int32) ([]ClaimCo
 	var items []ClaimContentBatchRow
 	for rows.Next() {
 		var i ClaimContentBatchRow
-		if err := rows.Scan(&i.ID, &i.ArticleID, &i.Attempts); err != nil {
+		if err := rows.Scan(
+			&i.ID,
+			&i.ArticleID,
+			&i.Attempts,
+			&i.Deferrals,
+			&i.WaitSeconds,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -60,38 +84,74 @@ func (q *Queries) ClaimContentBatch(ctx context.Context, limit int32) ([]ClaimCo
 	return items, nil
 }
 
-const completeContentJob = `-- name: CompleteContentJob :exec
+const completeContentJob = `-- name: CompleteContentJob :one
 UPDATE outbox
 SET status     = 'done',
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
 WHERE id = $1
-  AND status = 'processing'
+  AND type = 'article_content' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $2::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
-func (q *Queries) CompleteContentJob(ctx context.Context, id uuid.UUID) error {
-	_, err := q.db.Exec(ctx, completeContentJob, id)
-	return err
+type CompleteContentJobParams struct {
+	ID      uuid.UUID
+	ClaimID uuid.UUID
 }
 
-const deferContentJob = `-- name: DeferContentJob :exec
+func (q *Queries) CompleteContentJob(ctx context.Context, arg CompleteContentJobParams) (string, error) {
+	row := q.db.QueryRow(ctx, completeContentJob, arg.ID, arg.ClaimID)
+	var status string
+	err := row.Scan(&status)
+	return status, err
+}
+
+const contentIsSufficient = `-- name: ContentIsSufficient :one
+SELECT EXISTS (
+    SELECT 1 FROM articles WHERE id = $1 AND length(btrim(content)) >= 500
+)::boolean AS sufficient
+`
+
+func (q *Queries) ContentIsSufficient(ctx context.Context, id uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, contentIsSufficient, id)
+	var sufficient bool
+	err := row.Scan(&sufficient)
+	return sufficient, err
+}
+
+const deferContentJob = `-- name: DeferContentJob :one
 UPDATE outbox
 SET status = 'pending',
+    deferred = true, deferrals = deferrals + 1,
     attempts = GREATEST(0, attempts - 1),
     available_at = now() + make_interval(secs => $1::double precision),
     last_error = $2,
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
-WHERE id = $3 AND status = 'processing'
+WHERE id = $3
+  AND type = 'article_content' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $4::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
 type DeferContentJobParams struct {
 	DelaySeconds float64
 	Cause        *string
 	ID           uuid.UUID
+	ClaimID      uuid.UUID
 }
 
-func (q *Queries) DeferContentJob(ctx context.Context, arg DeferContentJobParams) error {
-	_, err := q.db.Exec(ctx, deferContentJob, arg.DelaySeconds, arg.Cause, arg.ID)
-	return err
+func (q *Queries) DeferContentJob(ctx context.Context, arg DeferContentJobParams) (string, error) {
+	row := q.db.QueryRow(ctx, deferContentJob,
+		arg.DelaySeconds,
+		arg.Cause,
+		arg.ID,
+		arg.ClaimID,
+	)
+	var status string
+	err := row.Scan(&status)
+	return status, err
 }
 
 const enqueueMissingContentJobs = `-- name: EnqueueMissingContentJobs :execrows
@@ -102,7 +162,6 @@ SELECT gen_random_uuid(),
        jsonb_build_object('article_id', article.id::text)
 FROM articles AS article
 WHERE (article.content IS NULL
-       OR btrim(article.content) = ''
        OR length(btrim(article.content)) < 500)
   AND EXISTS (
         SELECT 1
@@ -131,50 +190,67 @@ func (q *Queries) EnqueueMissingContentJobs(ctx context.Context, limit int32) (i
 	return result.RowsAffected(), nil
 }
 
-const failContentJob = `-- name: FailContentJob :exec
+const failContentJob = `-- name: FailContentJob :one
 UPDATE outbox
-SET status = CASE
-                 WHEN attempts >= $2 THEN 'failed'
+SET deferred = false, status = CASE
+                 WHEN attempts >= $1 THEN 'failed'
                  ELSE 'pending'
     END,
     available_at = CASE
-                       WHEN attempts >= $2 THEN available_at
+                       WHEN attempts >= $1 THEN available_at
                        ELSE now() + make_interval(secs => LEAST(30 * power(2, attempts - 1), 3600))
         END,
-    last_error = $3,
-    updated_at = now()
-WHERE id = $1
-  AND status = 'processing'
+    last_error   = $2,
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
+    updated_at   = now()
+WHERE id = $3
+  AND type = 'article_content' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $4::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
 type FailContentJobParams struct {
-	ID        uuid.UUID
-	Attempts  int32
-	LastError *string
+	MaxAttempts int32
+	LastError   *string
+	ID          uuid.UUID
+	ClaimID     uuid.UUID
 }
 
-func (q *Queries) FailContentJob(ctx context.Context, arg FailContentJobParams) error {
-	_, err := q.db.Exec(ctx, failContentJob, arg.ID, arg.Attempts, arg.LastError)
-	return err
+func (q *Queries) FailContentJob(ctx context.Context, arg FailContentJobParams) (string, error) {
+	row := q.db.QueryRow(ctx, failContentJob,
+		arg.MaxAttempts,
+		arg.LastError,
+		arg.ID,
+		arg.ClaimID,
+	)
+	var status string
+	err := row.Scan(&status)
+	return status, err
 }
 
-const failContentJobPermanently = `-- name: FailContentJobPermanently :exec
+const failContentJobPermanently = `-- name: FailContentJobPermanently :one
 UPDATE outbox
 SET status     = 'failed',
-    last_error = $2,
+    last_error = $1,
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
     updated_at = now()
-WHERE id = $1
-  AND status = 'processing'
+WHERE id = $2
+  AND type = 'article_content' AND status = 'processing'
+  AND outbox_claim_current(attempt_id, $3::uuid, lease_until, execution_deadline)
+RETURNING status
 `
 
 type FailContentJobPermanentlyParams struct {
-	ID        uuid.UUID
 	LastError *string
+	ID        uuid.UUID
+	ClaimID   uuid.UUID
 }
 
-func (q *Queries) FailContentJobPermanently(ctx context.Context, arg FailContentJobPermanentlyParams) error {
-	_, err := q.db.Exec(ctx, failContentJobPermanently, arg.ID, arg.LastError)
-	return err
+func (q *Queries) FailContentJobPermanently(ctx context.Context, arg FailContentJobPermanentlyParams) (string, error) {
+	row := q.db.QueryRow(ctx, failContentJobPermanently, arg.LastError, arg.ID, arg.ClaimID)
+	var status string
+	err := row.Scan(&status)
+	return status, err
 }
 
 const getContentTarget = `-- name: GetContentTarget :one
@@ -223,18 +299,43 @@ func (q *Queries) GetContentTarget(ctx context.Context, id uuid.UUID) (GetConten
 	return i, err
 }
 
-const reclaimStaleContentJobs = `-- name: ReclaimStaleContentJobs :execrows
+const heartbeatContentClaim = `-- name: HeartbeatContentClaim :execrows
 UPDATE outbox
-SET status       = 'pending',
-    available_at = now(),
-    updated_at   = now()
+SET lease_until = clock_timestamp() + make_interval(secs => $1::double precision)
 WHERE type = 'article_content'
   AND status = 'processing'
-  AND updated_at < now() - interval '10 minutes'
+  AND id = $2 AND attempt_id = $3::uuid
+  AND outbox_claim_current(attempt_id, $3::uuid, lease_until, execution_deadline)
 `
 
-func (q *Queries) ReclaimStaleContentJobs(ctx context.Context) (int64, error) {
-	result, err := q.db.Exec(ctx, reclaimStaleContentJobs)
+type HeartbeatContentClaimParams struct {
+	LeaseSeconds float64
+	ID           uuid.UUID
+	ClaimID      uuid.UUID
+}
+
+func (q *Queries) HeartbeatContentClaim(ctx context.Context, arg HeartbeatContentClaimParams) (int64, error) {
+	result, err := q.db.Exec(ctx, heartbeatContentClaim, arg.LeaseSeconds, arg.ID, arg.ClaimID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const reclaimStaleContentJobs = `-- name: ReclaimStaleContentJobs :execrows
+UPDATE outbox
+SET status = 'pending',
+    available_at = now(),
+    attempt_id = NULL, lease_until = NULL, execution_deadline = NULL,
+    updated_at = now()
+WHERE type = 'article_content'
+  AND status = 'processing'
+  AND ((attempt_id IS NULL AND updated_at < now() - interval '10 minutes')
+       OR LEAST(lease_until, execution_deadline) + make_interval(secs => $1::double precision) <= clock_timestamp())
+`
+
+func (q *Queries) ReclaimStaleContentJobs(ctx context.Context, graceSeconds float64) (int64, error) {
+	result, err := q.db.Exec(ctx, reclaimStaleContentJobs, graceSeconds)
 	if err != nil {
 		return 0, err
 	}

@@ -13,6 +13,53 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const claimSourceRun = `-- name: ClaimSourceRun :one
+WITH candidate AS (
+    SELECT source_configurations.id, source_configurations.run_attempt_id
+    FROM source_configurations
+    WHERE source_configurations.id = $5
+      AND (
+        (run_attempt_id IS NULL AND (last_run_at IS NULL OR last_run_at <= $6::timestamptz))
+        OR (source_configurations.run_attempt_id IS NOT NULL
+            AND LEAST(run_lease_until, run_deadline) + $7::interval <= clock_timestamp())
+      )
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE source_configurations sc
+SET run_started_at = COALESCE(sc.run_started_at, $1::timestamptz),
+    run_attempt_id = $2::uuid,
+    run_lease_until = clock_timestamp() + $3::interval,
+    run_deadline = clock_timestamp() + $4::interval
+FROM candidate
+WHERE sc.id = candidate.id
+RETURNING (candidate.run_attempt_id IS NOT NULL)::boolean AS reclaimed
+`
+
+type ClaimSourceRunParams struct {
+	StartedAt        pgtype.Timestamptz
+	AttemptID        uuid.UUID
+	LeaseDuration    pgtype.Interval
+	ExecutionTimeout pgtype.Interval
+	ConfigurationID  uuid.UUID
+	DueBefore        pgtype.Timestamptz
+	GracePeriod      pgtype.Interval
+}
+
+func (q *Queries) ClaimSourceRun(ctx context.Context, arg ClaimSourceRunParams) (bool, error) {
+	row := q.db.QueryRow(ctx, claimSourceRun,
+		arg.StartedAt,
+		arg.AttemptID,
+		arg.LeaseDuration,
+		arg.ExecutionTimeout,
+		arg.ConfigurationID,
+		arg.DueBefore,
+		arg.GracePeriod,
+	)
+	var reclaimed bool
+	err := row.Scan(&reclaimed)
+	return reclaimed, err
+}
+
 const createSource = `-- name: CreateSource :one
 INSERT INTO sources (id, name, type)
 VALUES ($1, $2, $3)
@@ -41,7 +88,7 @@ func (q *Queries) CreateSource(ctx context.Context, arg CreateSourceParams) (Sou
 const createSourceConfiguration = `-- name: CreateSourceConfiguration :one
 INSERT INTO source_configurations (id, source_id, type, config)
 VALUES ($1, $2, $3, $4)
-RETURNING id, source_id, type, config, created_at, updated_at, last_run_at
+RETURNING id, source_id, type, config, created_at, updated_at, last_run_at, run_started_at, run_attempt_id, run_lease_until, run_deadline
 `
 
 type CreateSourceConfigurationParams struct {
@@ -67,8 +114,36 @@ func (q *Queries) CreateSourceConfiguration(ctx context.Context, arg CreateSourc
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.LastRunAt,
+		&i.RunStartedAt,
+		&i.RunAttemptID,
+		&i.RunLeaseUntil,
+		&i.RunDeadline,
 	)
 	return i, err
+}
+
+const finishSourceRun = `-- name: FinishSourceRun :execrows
+UPDATE source_configurations
+SET last_run_at = run_started_at,
+    run_started_at = NULL,
+    run_attempt_id = NULL,
+    run_lease_until = NULL,
+    run_deadline = NULL
+WHERE id = $1
+  AND outbox_claim_current(run_attempt_id, $2::uuid, run_lease_until, run_deadline)
+`
+
+type FinishSourceRunParams struct {
+	ConfigurationID uuid.UUID
+	AttemptID       uuid.UUID
+}
+
+func (q *Queries) FinishSourceRun(ctx context.Context, arg FinishSourceRunParams) (int64, error) {
+	result, err := q.db.Exec(ctx, finishSourceRun, arg.ConfigurationID, arg.AttemptID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const getSourceByID = `-- name: GetSourceByID :one
@@ -110,7 +185,7 @@ func (q *Queries) GetSourceByName(ctx context.Context, name string) (Source, err
 }
 
 const getSourceConfigurationByID = `-- name: GetSourceConfigurationByID :one
-SELECT id, source_id, type, config, created_at, updated_at, last_run_at
+SELECT id, source_id, type, config, created_at, updated_at, last_run_at, run_started_at, run_attempt_id, run_lease_until, run_deadline
 FROM source_configurations
 WHERE id = $1
 `
@@ -126,12 +201,16 @@ func (q *Queries) GetSourceConfigurationByID(ctx context.Context, id uuid.UUID) 
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.LastRunAt,
+		&i.RunStartedAt,
+		&i.RunAttemptID,
+		&i.RunLeaseUntil,
+		&i.RunDeadline,
 	)
 	return i, err
 }
 
 const getSourceConfigurationByURL = `-- name: GetSourceConfigurationByURL :one
-SELECT id, source_id, type, config, created_at, updated_at, last_run_at
+SELECT id, source_id, type, config, created_at, updated_at, last_run_at, run_started_at, run_attempt_id, run_lease_until, run_deadline
 FROM source_configurations
 WHERE source_id = $1
   AND type = $2
@@ -156,12 +235,16 @@ func (q *Queries) GetSourceConfigurationByURL(ctx context.Context, arg GetSource
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.LastRunAt,
+		&i.RunStartedAt,
+		&i.RunAttemptID,
+		&i.RunLeaseUntil,
+		&i.RunDeadline,
 	)
 	return i, err
 }
 
 const listSourceConfigurations = `-- name: ListSourceConfigurations :many
-SELECT id, source_id, type, config, created_at, updated_at, last_run_at
+SELECT id, source_id, type, config, created_at, updated_at, last_run_at, run_started_at, run_attempt_id, run_lease_until, run_deadline
 FROM source_configurations
 WHERE source_id = $1
 ORDER BY type, id
@@ -184,6 +267,10 @@ func (q *Queries) ListSourceConfigurations(ctx context.Context, sourceID uuid.UU
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.LastRunAt,
+			&i.RunStartedAt,
+			&i.RunAttemptID,
+			&i.RunLeaseUntil,
+			&i.RunDeadline,
 		); err != nil {
 			return nil, err
 		}
@@ -196,7 +283,7 @@ func (q *Queries) ListSourceConfigurations(ctx context.Context, sourceID uuid.UU
 }
 
 const listSourceConfigurationsPage = `-- name: ListSourceConfigurationsPage :many
-SELECT id, source_id, type, config, created_at, updated_at, last_run_at
+SELECT id, source_id, type, config, created_at, updated_at, last_run_at, run_started_at, run_attempt_id, run_lease_until, run_deadline
 FROM source_configurations
 WHERE (
     $1::timestamptz IS NULL
@@ -232,6 +319,10 @@ func (q *Queries) ListSourceConfigurationsPage(ctx context.Context, arg ListSour
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.LastRunAt,
+			&i.RunStartedAt,
+			&i.RunAttemptID,
+			&i.RunLeaseUntil,
+			&i.RunDeadline,
 		); err != nil {
 			return nil, err
 		}
@@ -378,24 +469,29 @@ func (q *Queries) ListSourcesPage(ctx context.Context, arg ListSourcesPageParams
 	return items, nil
 }
 
-const markSourceConfigurationsRun = `-- name: MarkSourceConfigurationsRun :exec
+const renewSourceRun = `-- name: RenewSourceRun :execrows
 UPDATE source_configurations
-SET last_run_at = $1
-WHERE id = ANY($2)
+SET run_lease_until = clock_timestamp() + $1::interval
+WHERE id = $2
+  AND outbox_claim_current(run_attempt_id, $3::uuid, run_lease_until, run_deadline)
 `
 
-type MarkSourceConfigurationsRunParams struct {
-	RunAt pgtype.Timestamptz
-	Ids   []uuid.UUID
+type RenewSourceRunParams struct {
+	LeaseDuration   pgtype.Interval
+	ConfigurationID uuid.UUID
+	AttemptID       uuid.UUID
 }
 
-func (q *Queries) MarkSourceConfigurationsRun(ctx context.Context, arg MarkSourceConfigurationsRunParams) error {
-	_, err := q.db.Exec(ctx, markSourceConfigurationsRun, arg.RunAt, arg.Ids)
-	return err
+func (q *Queries) RenewSourceRun(ctx context.Context, arg RenewSourceRunParams) (int64, error) {
+	result, err := q.db.Exec(ctx, renewSourceRun, arg.LeaseDuration, arg.ConfigurationID, arg.AttemptID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const sourceConfigurationsByType = `-- name: SourceConfigurationsByType :many
-SELECT id, source_id, type, config, created_at, updated_at, last_run_at
+SELECT id, source_id, type, config, created_at, updated_at, last_run_at, run_started_at, run_attempt_id, run_lease_until, run_deadline
 FROM source_configurations
 WHERE source_id = $1
   AND type = $2
@@ -424,6 +520,10 @@ func (q *Queries) SourceConfigurationsByType(ctx context.Context, arg SourceConf
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.LastRunAt,
+			&i.RunStartedAt,
+			&i.RunAttemptID,
+			&i.RunLeaseUntil,
+			&i.RunDeadline,
 		); err != nil {
 			return nil, err
 		}
@@ -440,7 +540,7 @@ UPDATE source_configurations
 SET config = $2,
     updated_at = now()
 WHERE id = $1
-RETURNING id, source_id, type, config, created_at, updated_at, last_run_at
+RETURNING id, source_id, type, config, created_at, updated_at, last_run_at, run_started_at, run_attempt_id, run_lease_until, run_deadline
 `
 
 type UpdateSourceConfigurationParams struct {
@@ -459,6 +559,10 @@ func (q *Queries) UpdateSourceConfiguration(ctx context.Context, arg UpdateSourc
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.LastRunAt,
+		&i.RunStartedAt,
+		&i.RunAttemptID,
+		&i.RunLeaseUntil,
+		&i.RunDeadline,
 	)
 	return i, err
 }

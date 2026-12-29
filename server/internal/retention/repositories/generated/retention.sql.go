@@ -120,7 +120,7 @@ const listExpiredArticleIDs = `-- name: ListExpiredArticleIDs :many
 SELECT id
 FROM articles
 WHERE published_at < $1
-ORDER BY published_at
+ORDER BY published_at, id
 LIMIT $2
 `
 
@@ -156,6 +156,11 @@ const purgeDoneOutboxRows = `-- name: PurgeDoneOutboxRows :execrows
 DELETE FROM outbox
 WHERE status = 'done'
   AND updated_at < $1
+  AND (type <> 'webhook_delivery' OR NOT EXISTS (
+      SELECT 1 FROM notifications
+      WHERE notifications.id = CASE WHEN pg_input_is_valid(outbox.payload->>'notification_id', 'uuid')
+           THEN (outbox.payload->>'notification_id')::uuid END
+  ))
 `
 
 // Completed rows are audit trail only; failed rows keep a longer replay window.
@@ -171,6 +176,11 @@ const purgeFailedOutboxRows = `-- name: PurgeFailedOutboxRows :execrows
 DELETE FROM outbox
 WHERE status = 'failed'
   AND updated_at < $1
+  AND (type <> 'webhook_delivery' OR NOT EXISTS (
+      SELECT 1 FROM notifications
+      WHERE notifications.id = CASE WHEN pg_input_is_valid(outbox.payload->>'notification_id', 'uuid')
+           THEN (outbox.payload->>'notification_id')::uuid END
+  ))
 `
 
 func (q *Queries) PurgeFailedOutboxRows(ctx context.Context, updatedAt pgtype.Timestamptz) (int64, error) {

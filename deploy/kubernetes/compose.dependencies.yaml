@@ -19,6 +19,12 @@ services:
         published: "1369"
         host_ip: "${MACRO_TERMINAL_DEPENDENCY_BIND_ADDRESS:?set the private Docker bridge gateway}"
         protocol: tcp
+  ahnlich-ai:
+    ports:
+      - target: 1370
+        published: "1370"
+        host_ip: "${MACRO_TERMINAL_DEPENDENCY_BIND_ADDRESS:?set the private Docker bridge gateway}"
+        protocol: tcp
   otel-collector:
     ports:
       - target: 4318

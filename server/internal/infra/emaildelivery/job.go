@@ -7,7 +7,10 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/Rahmannugar/macro-terminal/server/internal/config"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/emaildelivery/models"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/telemetry"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -21,17 +24,17 @@ const (
 
 type Repository interface {
 	ReclaimStaleJobs(ctx context.Context) (int64, error)
-	ClaimBatch(ctx context.Context, limit int32) ([]models.ClaimedJob, error)
-	Complete(ctx context.Context, id uuid.UUID) error
-	Fail(ctx context.Context, id uuid.UUID, maxAttempts int32, cause string, retryAfterSeconds float64) error
-	FailPermanently(ctx context.Context, id uuid.UUID, cause string) error
+	ClaimBatch(ctx context.Context, limit int32, timeout time.Duration) ([]models.ClaimedJob, error)
+	Heartbeat(ctx context.Context, work models.ClaimedJob) error
+	Complete(ctx context.Context, work models.ClaimedJob) error
+	Fail(ctx context.Context, work models.ClaimedJob, maxAttempts int32, cause string, retryAfterSeconds float64) error
+	FailPermanently(ctx context.Context, work models.ClaimedJob, status, cause string) error
 	Delivery(ctx context.Context, id uuid.UUID) (models.Delivery, error)
-	MarkDelivered(ctx context.Context, id uuid.UUID, providerID string) (int64, error)
-	MarkTerminal(ctx context.Context, id uuid.UUID, status string, cause string) (int64, error)
-	NoteError(ctx context.Context, id uuid.UUID, cause string) error
+	CommitDelivered(ctx context.Context, work models.ClaimedJob, providerID string) error
 }
 
 type Job struct {
+	Timeout    time.Duration
 	repository Repository
 	queue      *Queue
 	sender     *ResendSender
@@ -41,6 +44,7 @@ type Job struct {
 
 func NewJob(repository Repository, queue *Queue, sender *ResendSender, logger *slog.Logger) *Job {
 	return &Job{
+		Timeout:    config.DefaultWorker().EmailDeliveryTimeout,
 		repository: repository,
 		queue:      queue,
 		sender:     sender,
@@ -93,21 +97,25 @@ func (job *Job) cycle(ctx context.Context) error {
 	}
 	stats.reclaimed = reclaimed
 
-	claimed, err := job.repository.ClaimBatch(ctx, batchSize)
-	if err != nil {
-		return err
-	}
-	stats.claimed = len(claimed)
-	if len(claimed) == 0 {
-		if stats.reclaimed > 0 {
-			job.logCycle(ctx, stats)
-		}
-		return nil
-	}
-
 	var processErr error
-	for _, work := range claimed {
-		if err := job.process(ctx, work, &stats); err != nil {
+	for range batchSize {
+		claimed, err := job.repository.ClaimBatch(ctx, 1, job.Timeout)
+		if err != nil {
+			return errors.Join(processErr, err)
+		}
+		if len(claimed) == 0 {
+			break
+		}
+		work := claimed[0]
+		stats.claimed++
+		started := time.Now()
+		err = joblease.Run(ctx, job.Timeout, func(ctx context.Context) error {
+			return job.repository.Heartbeat(ctx, work)
+		}, func(ctx context.Context) error {
+			return job.process(ctx, work, &stats)
+		})
+		telemetry.Processed(ctx, "email_delivery", started, 1)
+		if err != nil {
 			job.logger.ErrorContext(ctx,
 				"Email delivery job handling failed",
 				"event", "emaildelivery.job_error",
@@ -117,10 +125,12 @@ func (job *Job) cycle(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			processErr = err
+			processErr = errors.Join(processErr, err)
 		}
 	}
-	job.logCycle(ctx, stats)
+	if stats.claimed > 0 || stats.reclaimed > 0 {
+		job.logCycle(ctx, stats)
+	}
 	return processErr
 }
 
@@ -133,7 +143,7 @@ func (job *Job) process(
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			stats.failedFinal++
-			return job.repository.FailPermanently(ctx, work.ID, "email delivery row missing")
+			return job.repository.FailPermanently(ctx, work, "failed", "email delivery row missing")
 		}
 		return job.backoff(ctx, work, stats, err, 0)
 	}
@@ -141,7 +151,11 @@ func (job *Job) process(
 	// A delivery that already reached a terminal state owns no more sends; the
 	// outbox row is simply closed behind it.
 	if delivery.Status != "pending" {
-		return job.repository.Complete(ctx, work.ID)
+		if err := job.repository.Complete(ctx, work); err != nil {
+			return err
+		}
+		telemetry.Transition(ctx, "email_delivery", "reconciled", 1)
+		return nil
 	}
 
 	if !time.Now().UTC().Before(delivery.ExpiresAt) {
@@ -153,31 +167,24 @@ func (job *Job) process(
 			"delivery_id", work.DeliveryID,
 			"reason", "expired",
 		)
-		_, markErr := job.repository.MarkTerminal(ctx, delivery.ID, "expired", "verification expired before delivery")
-		if markErr != nil {
-			return markErr
-		}
-		return job.repository.FailPermanently(ctx, work.ID, "verification expired before delivery")
+		return job.repository.FailPermanently(ctx, work, "expired", "verification expired before delivery")
+	}
+
+	if work.Attempts > maxAttempts {
+		stats.failedFinal++
+		return job.repository.FailPermanently(ctx, work, "failed", "email delivery attempt budget exhausted")
 	}
 
 	payload, err := job.queue.Decrypt(delivery.ID, delivery.Nonce, delivery.Ciphertext)
 	if err != nil {
 		stats.failedFinal++
-		_, markErr := job.repository.MarkTerminal(ctx, delivery.ID, "failed", "payload could not be decrypted")
-		if markErr != nil {
-			return markErr
-		}
-		return job.repository.FailPermanently(ctx, work.ID, "email payload could not be decrypted")
+		return job.repository.FailPermanently(ctx, work, "failed", "email payload could not be decrypted")
 	}
 
-	subject, text, ok := render(delivery.Template, payload, time.Now().UTC())
+	subject, text, ok := render(delivery.Template, payload)
 	if !ok {
 		stats.failedFinal++
-		_, markErr := job.repository.MarkTerminal(ctx, delivery.ID, "failed", "unknown email template")
-		if markErr != nil {
-			return markErr
-		}
-		return job.repository.FailPermanently(ctx, work.ID,
+		return job.repository.FailPermanently(ctx, work, "failed",
 			truncate(fmt.Sprintf("unknown email template %q", delivery.Template), maxCauseLength))
 	}
 
@@ -203,11 +210,7 @@ func (job *Job) process(
 				"delivery_id", work.DeliveryID,
 				"reason", cause,
 			)
-			_, markErr := job.repository.MarkTerminal(ctx, delivery.ID, "failed", cause)
-			if markErr != nil {
-				return markErr
-			}
-			return job.repository.FailPermanently(ctx, work.ID, cause)
+			return job.repository.FailPermanently(ctx, work, "failed", cause)
 		}
 		retryAfter := 0.0
 		if errors.As(err, &failure) {
@@ -216,20 +219,8 @@ func (job *Job) process(
 		return job.backoff(ctx, work, stats, err, retryAfter)
 	}
 
-	rows, err := job.repository.MarkDelivered(ctx, delivery.ID, providerID)
-	if err != nil {
+	if err := job.repository.CommitDelivered(ctx, work, providerID); err != nil {
 		return job.backoff(ctx, work, stats, err, 0)
-	}
-	if rows == 0 {
-		job.logger.WarnContext(ctx,
-			"Email delivery was already finalized by another writer",
-			"event", "emaildelivery.raced",
-			"outbox_id", work.ID,
-			"delivery_id", work.DeliveryID,
-		)
-	}
-	if err := job.repository.Complete(ctx, work.ID); err != nil {
-		return err
 	}
 	stats.delivered++
 
@@ -250,7 +241,17 @@ func (job *Job) backoff(
 	cause error,
 	retryAfterSeconds float64,
 ) error {
-	stats.failedRetry++
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if errors.Is(cause, joblease.ErrLost) {
+		return cause
+	}
+	if work.Attempts >= maxAttempts {
+		stats.failedFinal++
+	} else {
+		stats.failedRetry++
+	}
 	job.logger.WarnContext(ctx,
 		"Email delivery attempt failed",
 		"event", "emaildelivery.failed",
@@ -259,9 +260,8 @@ func (job *Job) backoff(
 		"attempts", work.Attempts,
 		"error", truncate(cause.Error(), maxCauseLength),
 	)
-	noteErr := job.repository.NoteError(ctx, work.DeliveryID, truncate(cause.Error(), maxCauseLength))
-	failErr := job.repository.Fail(ctx, work.ID, maxAttempts, truncate(cause.Error(), maxCauseLength), retryAfterSeconds)
-	return errors.Join(cause, noteErr, failErr)
+	failErr := job.repository.Fail(ctx, work, maxAttempts, truncate(cause.Error(), maxCauseLength), retryAfterSeconds)
+	return errors.Join(cause, failErr)
 }
 
 func (job *Job) logCycle(ctx context.Context, stats cycleStats) {
@@ -276,39 +276,21 @@ func (job *Job) logCycle(ctx context.Context, stats cycleStats) {
 	)
 }
 
-func render(templateName string, payload Payload, now time.Time) (string, string, bool) {
+func render(templateName string, payload Payload) (string, string, bool) {
+	// Resend compares the body as well as the key. The expiry text must survive a retry unchanged.
+	expiry := payload.ExpiresAt.UTC().Format("15:04:05 UTC on 2 Jan 2006")
 	switch templateName {
 	case TemplateVerification:
-		return "Your Macro Terminal sign-up code", verificationText(payload, now), true
+		return "Your Macro Terminal sign-up code", fmt.Sprintf(
+			"Your Macro Terminal sign-up code is %s.\n\nIt expires at %s. If you did not request this code, you can ignore this email.",
+			payload.Code, expiry), true
 	case TemplatePasswordReset:
-		return "Reset your Macro Terminal password", passwordResetText(payload, now), true
+		return "Reset your Macro Terminal password", fmt.Sprintf(
+			"Reset your Macro Terminal password:\n%s\n\nThis link expires at %s. If you did not request this reset, you can ignore this email.",
+			payload.URL, expiry), true
 	default:
 		return "", "", false
 	}
-}
-
-func verificationText(payload Payload, now time.Time) string {
-	minutes := int(payload.ExpiresAt.Sub(now).Minutes() + 0.5)
-	if minutes < 1 {
-		minutes = 1
-	}
-	return fmt.Sprintf(
-		"Your Macro Terminal sign-up code is %s.\n\nIt expires in %d minutes. If you did not request this code, you can ignore this email.",
-		payload.Code,
-		minutes,
-	)
-}
-
-func passwordResetText(payload Payload, now time.Time) string {
-	minutes := int(payload.ExpiresAt.Sub(now).Minutes() + 0.5)
-	if minutes < 1 {
-		minutes = 1
-	}
-	return fmt.Sprintf(
-		"Reset your Macro Terminal password:\n%s\n\nIt expires in %d minutes. If you did not request this reset, you can ignore this email.",
-		payload.URL,
-		minutes,
-	)
 }
 
 func truncate(value string, limit int) string {

@@ -20,6 +20,6 @@ WHERE id = $1;
 
 -- name: ReplayOutboxJob :one
 UPDATE outbox
-SET status = 'pending', attempts = 0, available_at = now(), last_error = NULL, updated_at = now()
+SET status = 'pending', attempts = 0, deferrals = 0, deferred = false, available_at = now(), last_error = NULL, updated_at = now()
 WHERE id = $1 AND status = 'failed'
 RETURNING id, type, status, attempts, last_error, created_at, updated_at;

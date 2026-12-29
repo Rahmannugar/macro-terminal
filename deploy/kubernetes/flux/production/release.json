@@ -9,7 +9,7 @@
     }
   },
   "spec": {
-    "suspend": false,
+    "suspend": true,
     "interval": "5m",
     "timeout": "10m",
     "releaseName": "macro-terminal",

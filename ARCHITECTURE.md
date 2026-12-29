@@ -41,15 +41,12 @@ The HTTP surface is mapped in [API.md](API.md).
                                   │        │
                     ┌─────────────▼──┐  ┌──▼────────────────────────────┐
                     │  Providers     │  │  Gemini API                    │
-                    │  RSS · API ·   │  │  embeddings · explanations ·   │
-                    │  web selectors │  │  enrichment tagging            │
-                    │  · market APIs │  └───────────────┬────────────────┘
-                    └────────────────┘                  │ external vectors
-                                                    ┌──▼────────────────────┐
-                                                    │  Ahnlich DB           │
-                                                    │  vector index (store  │
-                                                    │  "articles", cosine)  │
-                                                    └───────────────────────┘
+                    │  RSS · API ·   │  │  explanations · enrichment     │
+                    │  web selectors │  └────────────────────────────────┘
+                    │  · market APIs │
+                    └────────────────┘
+
+  API + worker → Ahnlich AI (BGE) → Ahnlich DB (cosine index)
 
   Authlier (managed auth service) ── session cookie + /auth/* proxy
   New Relic ← OpenTelemetry collector ← API + worker traces/metrics/logs
@@ -63,8 +60,8 @@ The HTTP surface is mapped in [API.md](API.md).
 - **React 19 + Vite + TypeScript** — single-page client (`client/`), TanStack Query, Tailwind
 - **PostgreSQL** — system of record for all domain data; Tern migrations, sqlc-generated repositories
 - **Redis** — durable outbox relay (Streams), live-feed wake channel, short-lived AI-explanation cache
-- **Ahnlich DB** — vector index. Gemini embeds; Ahnlich stores the vectors and answers cosine nearest-neighbour queries from an in-memory index with a persistence snapshot on disk. There is no pgvector and no embedding table in PostgreSQL.
-- **Gemini** — embeddings (`gemini-embedding-001`), article/event explanations, enrichment tagging
+- **Ahnlich AI and DB** — Ahnlich AI embeds text using BGE Base English v1.5. Ahnlich DB stores the vectors and answers cosine nearest-neighbour queries from its in-memory index with persistence snapshots on disk.
+- **Gemini** — article and event explanations, enrichment tagging
 - **Authlier** — authentication; session cookie, `/auth/*` reverse-proxied
 - **Caddy** — production reverse proxy and static SPA serving
 - **OpenTelemetry → New Relic** — traces, metrics, structured logs via the collector
@@ -108,7 +105,7 @@ Two long-running processes share one module and one database.
 
 ### API — `server/cmd/api`
 
-Serves the whole HTTP surface: health probes, the Authlier proxy, `/api/v1/*` for users and admins, the OpenAPI document and Scalar reference at `/docs`, and the live-feed SSE endpoint. It never runs scheduled work. The searcher (Ahnlich) is constructed only when both the Gemini API key and the Ahnlich address are configured; otherwise search endpoints answer 503 `search_unavailable`.
+Serves the whole HTTP surface: health probes, the Authlier proxy, `/api/v1/*` for users and admins, the OpenAPI document and Scalar reference at `/docs`, and the live-feed SSE endpoint. It never runs scheduled work. Semantic search requires both Ahnlich AI and Ahnlich DB addresses. Without them, search endpoints answer 503 `search_unavailable`.
 
 ### Worker — `server/cmd/worker`
 
@@ -121,10 +118,11 @@ Background pipelines:
 | Ingestion runner | per-source cadence (news 5m, central banks 15m, calendar/official 30m, market 1m) | Fetch → normalize → deduplicate → map → persist articles and calendar events; wake on configuration changes via PostgreSQL LISTEN/NOTIFY |
 | Enrichment cycle | 30s tick + outbox wake | Batch AI tagging of stored articles (entity/entity-pair/topic/person/institution lists, trimmed and validated) |
 | Hydration cycle | 30s tick + outbox wake | Fetch the full article body for feed teasers (selector → Readability → generic container), store only when longer than what is already there |
-| Indexing cycle | 30s tick + outbox wake | Gemini-embed enriched articles into the Ahnlich vector store |
+| Indexing cycle | 30s tick + outbox wake | Embed enriched articles with Ahnlich AI and store them in Ahnlich DB |
 | Clustering cycle | 30s tick + outbox wake | Group semantically similar, date-adjacent articles into story clusters |
 | Notification fan-out | outbox wake | Turn followed-pair matches into per-user in-app notifications and Slack/Discord webhook deliveries |
-| Market backfill | on boot + daily | Fill missing candle history (up to five years) for tracked pairs |
+| Market backfill | on boot + every 5m | Fill missing candle history (up to five years) for tracked pairs |
+| Retention | on boot + daily, with a 1m recovery poll | Remove expired articles and vectors, old outbox history, and old read notifications |
 | Live-feed publisher | after each persist pass | XADD a `feed` invalidation signal to Redis Streams for connected SSE clients |
 
 ## Domain map
@@ -147,9 +145,9 @@ Every package under `server/internal/` and what it owns:
 | `entities` | Entities, economic indicators, knowledge terms, entity-pair catalog |
 | `sources` | Source and source-configuration CRUD, schedule state |
 | `hydration` | Full-body article extraction (selector → Readability → generic) |
-| `ai` | Gemini client: embeddings, explanations, batch enrichment (behind an `Enricher`/`Embedder` contract) |
+| `ai` | Gemini client for explanations and batch enrichment |
 | `enrichment` | Outbox pipeline that batch-tags articles with AI |
-| `vector` | Ahnlich client: store/search article vectors; Gemini embeds, Ahnlich stores and ranks |
+| `vector` | Ahnlich clients for embedding, storing, and ranking article vectors |
 | `indexing` | Outbox pipeline that embeds enriched articles into the vector store |
 | `clustering` | Story-cluster pipeline and related-article queries |
 | `search` | Semantic search endpoint; keyset cursor over vector rank |
@@ -167,11 +165,11 @@ Every package under `server/internal/` and what it owns:
 
 ### Ingestion
 
-1. The cadence runner lists due source configurations (cadence compared against `last_run_at`, persisted so a restart never refetches work that just ran). Configuration changes wake it through LISTEN/NOTIFY; the minute tick is the recovery path.
+1. The cadence runner compares source configurations against `last_run_at`. Configuration changes wake it through LISTEN/NOTIFY, and the minute tick also checks for interrupted runs. A worker claims one configuration in PostgreSQL when a fetch slot opens. It renews a 30-second lease every 10 seconds and has a separate configurable two-minute deadline. Another attempt can claim the run after either expiry and the shared 15-second grace period.
 2. The matching adapter (RSS, API, or web selectors) fetches through the SSRF-hardened transport: browser user-agent for web article pages, retries with backoff and `Retry-After`, Redis-backed circuits grouped by host, credential reference, and feed/article operation. Throttling pauses requests immediately; repeated article access refusals produce a longer pause. Open circuits defer article work without consuming failure attempts, and one leased probe tests recovery.
 3. Normalization turns the payload into canonical candidates: tracking parameters stripped, relative links resolved, in-batch duplicates collapsed, invalid and homepage-only URLs rejected.
 4. Mapping runs a single immutable dictionary per pass (entities + knowledge terms + pairs; case-insensitive, word-boundary, longest-phrase-first). Mapped candidates are persisted; unmapped ones go to a queue without blocking the pass.
-5. Persistence is idempotent: a refetch is a no-op on identity, refreshes metadata, and keeps the original publication date.
+5. The source results and the cadence checkpoint commit in one transaction. Only the current attempt can commit. A recovery claim keeps the run’s original dispatch time and can refetch if the results never committed. Persistence still uses existing record identities for deduplication. Ordinary provider and persistence failures follow the source’s next scheduled interval. Cache refreshes and feed signals run after commit.
 
 Calendar sources parse through the same normalize/deduplicate path, classify rows by indicator, and store events idempotently on `(source, indicator, scheduled_at)`; non-calendar rows (speeches, reports, holidays) flow to news only with a valid deep link.
 
@@ -179,23 +177,41 @@ Calendar sources parse through the same normalize/deduplicate path, classify row
 
 Feed entries arrive as teasers. The hydration job re-fetches the article page and extracts the body in layers — the source's configured content selector first, then Readability, then a generic densest-container heuristic — storing only when the new body is longer than what is already stored, so a paywall or consent wall can never destroy a good body.
 
+Hydration claims jobs as fetch slots free up. Each job uses the shared heartbeat, lease and grace period with its own execution deadline. On retry, a body that already meets the 500-character discovery threshold satisfies the job. If a shorter body remains, hydration can fetch again. The current claim commits any body upgrade and job completion together.
+
 ### Enrichment and indexing
 
 A stored article with no enrichment is discovered by the enrichment cycle, claimed with skip-locked semantics, and sent to Gemini in batches of up to ten. Only known entity codes are kept; every list is trimmed, deduplicated, and capped. AI never writes links or touches the unmapped queue.
 
-Once enrichment is stored, the indexing cycle embeds the article with Gemini and writes the vector into the Ahnlich store with `article_id` and `published_at` predicates. Input is bounded by UTF-8 bytes and batches by a conservative token allowance. API and worker attempts, including backup-key attempts, reserve a shared rolling allowance in Redis before calling Gemini. Quota deferrals reschedule indexing without consuming its failure attempts; completed chunks remain stored. A stale vector for the same article is deleted before the new one is stored, so a rebuild can never duplicate. Index-loss recovery (`task reindex`) reopens completed and failed jobs.
+Enrichment claims one provider batch at a time. Hydration, enrichment, indexing, and clustering use PostgreSQL attempt IDs and execution deadlines. The worker heartbeats every 10 seconds to renew a 30-second lease. Deadlines default to two minutes and heartbeats leave them fixed. After either expiry and a 15-second grace period, a scheduler pass returns the work to the queue. A replacement checks the stored enrichment before calling the provider. The current claim must still own the job when it finalizes, and a new enrichment result and the outbox completion commit in the same transaction. The remaining job types use their existing recovery rules during the transition.
 
-Gemini circuits share Redis state across the API and worker, scoped by model operation and a hash of the credential. A paused primary key is skipped before reserving embedding allowance; a configured backup key may be tried once. Ahnlich has independent circuits per RPC method, so working reads do not hide failed writes. Quota responses pause immediately and honor provider retry times; five consecutive availability failures within ten minutes open a one-minute pause, increasing on failed recovery up to thirty minutes. Publisher access-refusal pauses start at thirty minutes. Only one leased request tests each paused dependency. Late outcomes cannot close a newer pause, cancelled callers release their probe, and unavailable Redis state temporarily stops external work. Invalid credentials and oversized vector responses are surfaced as request/configuration failures rather than availability outages.
+Once enrichment is stored, indexing claims an executable batch of up to ten and writes BGE vectors to `articles_bge_base_en_v15`. Each record carries the article ID, publication time, attempt start time, and a fingerprint of the bounded embedding input and publication time. A retry can complete using the latest vector if its fingerprint matches. The writer stores the replacement before deleting the older versions it observed. Lookups prefer newer versions among returned entries and emit each article ID at most once. PostgreSQL fences job completion. An Ahnlich request already in flight can still leave a stale vector because the vector write and the outbox update use separate services.
 
-Hydration, enrichment, indexing, and clustering persist paused work back to the outbox without using a failure attempt. `circuit.opened`, `circuit.probing`, `circuit.closed`, and `circuit.state_unavailable` logs identify dependency scope; transitions include retry timing. `hydration.deferred`, `ai.enrichment.deferred`, `indexing.deferred`, and `clustering.deferred` distinguish waiting from failed work. Pauses reduce repeated calls but do not grant publisher access or increase provider quotas. No new environment settings or database migration are required.
+The `reindex --prepare-bge` operation fills the new store from retained enriched articles without changing job state. It includes articles whose completed index job has aged out. A repeat preparation checks the current BGE fingerprint and only embeds new or changed inputs. Index-loss recovery (`task reindex`) reopens jobs for rebuilding.
+
+Clustering checks PostgreSQL membership before looking up neighbors. When it needs to write memberships, a short transaction locks the current outbox claim and the overlapping articles in UUID order, reads memberships again, and commits the cluster changes and completion together. If the claim expires before completion, the transaction rolls back.
+
+Gemini circuits share Redis state across the API and worker, scoped by model operation and a hash of the credential. A paused primary key is skipped and a configured backup key may be tried once. Ahnlich AI and DB have independent circuits per RPC method, so working reads do not hide failed writes. A circuit allows one leased recovery probe after a pause.
+
+Article jobs can defer paused work without using a failure attempt. A permanent hydration failure leaves the stored teaser available to enrichment. Circuit logs identify dependency scope and retry timing. Worker deferral events distinguish waiting from failed work.
 
 ### Search, related articles, and relevance
 
-`GET /api/v1/search/articles` embeds the query with the same Gemini model, asks Ahnlich for the nearest vectors (cosine), and hydrates authoritative rows from PostgreSQL in vector-rank order. The cursor is an opaque rank offset — keyset semantics over a similarity ranking, never offset pagination over SQL. Clustering and related lookup retrieve the source article's stored vector by `article_id` and search Ahnlich without calling Gemini. Cluster members are ordered and limited in PostgreSQL; semantic lookup fills pages only when those members are insufficient. Related lookup returns existing cluster members when the article has not been indexed yet. The home feed's "Relevant" sort embeds the user's followed pair symbols as the query; with no pairs it falls back to latest.
+`GET /api/v1/search/articles` embeds the query with the same BGE model, asks Ahnlich DB for the nearest vectors by cosine similarity, and hydrates authoritative rows from PostgreSQL in vector-rank order. The cursor tracks position in the similarity ranking. Clustering and related lookup retrieve the source article's stored vector by `article_id`. Cluster members are ordered and limited in PostgreSQL, with semantic lookup filling pages when those members are insufficient. Related lookup returns existing cluster members when the article has yet to be indexed. The home feed's "Relevant" sort embeds the user's followed pair symbols as the query and falls back to latest when there are no pairs.
 
 ### Notifications
 
-Following a pair subscribes the user to `new_article` and `new_calendar_event` alerts on every connected channel. The in-app rows are the source of truth; Slack/Discord channel rows mirror them and are re-synced on every toggle. A stored article or calendar event that matches a followed pair fans out per-user notifications and enqueues webhook deliveries on the shared outbox. Webhook URLs are validated against a host allowlist, encrypted at rest (AES-256-GCM), and never returned to the client — only a `host/…last4` hint. The worker decrypts and POSTs on delivery: 2xx completes, 429/5xx backs off, other 4xx fails permanently.
+Following a pair subscribes the user to `new_article` and `new_calendar_event` alerts on every connected channel. The in-app alert settings are the source of truth and the Slack and Discord settings mirror them. Fan-out claims one subject at a time using the shared heartbeat, lease, and grace period. It creates missing notification rows for enabled channels and completes the outbox job in the same PostgreSQL transaction. An existing notification keeps its read state and title when a replacement attempt replays the job.
+
+The separate webhook phase discovers Slack and Discord notification rows and enqueues delivery jobs. Webhook URLs use a host allowlist and AES-256-GCM encryption at rest. Clients receive only a redacted hint. Delivery claims one job at a time with the shared heartbeat and grace period and a configurable 45-second timeout. A 2xx completes the current claim. A lost response, 429, or 5xx can retry within the existing attempt limit. Other 4xx responses fail permanently. A retry can send a duplicate if the remote system accepted the first request. Retention keeps terminal webhook jobs while their notifications exist so routine cleanup cannot make those notifications eligible for another send.
+
+Authentication emails use the same heartbeat and grace period, with a separate 45-second timeout and one active delivery at a time. Retries reuse the delivery's Resend idempotency key and fixed expiry text. The worker checks the saved delivery status and expiry before sending. It records the result, clears the encrypted payload on terminal outcomes, and transitions the outbox claim in one PostgreSQL transaction.
+
+### Retention
+
+Expired articles and their dependents are removed in batches of at most 500. Completed outbox jobs, failed outbox jobs, and read notifications have independent cleanup claims. Each cleanup keeps its cutoff across attempts and uses the shared heartbeat, lease and grace period and a configurable two-minute deadline. The worker checks for due or interrupted work each minute. History cleanup can finish while Ahnlich is unavailable.
+
+Article batches delete vectors first. A replacement checks for remaining vectors before resuming the deletion. PostgreSQL rechecks which articles are still expired and commits their deletion and claim progress together. Ahnlich calls already in flight can still race PostgreSQL changes because the vector store and database commit independently.
 
 ### Live feed
 
@@ -203,7 +219,7 @@ After a persist pass that stored anything, the worker XADDs a `{"type":"feed"}` 
 
 ### Market data
 
-Candles are stored at `1min` and `1day` resolution from OANDA (FX, commodities, indices) and Binance (crypto). Larger timeframes (5min–4h, 1week, 1month) are aggregated server-side from stored candles in bounded windowed scans — no provider calls, no schema change. A backfill job fills missing history (up to five years) on every boot and daily thereafter.
+Candles are stored at `1min` and `1day` resolution from OANDA (FX, commodities, indices) and Binance (crypto). Larger timeframes (5min–4h, 1week, 1month) are aggregated server-side from stored candles in bounded windowed scans — no provider calls, no schema change. The backfill job scans for missing history on boot and every five minutes. It claims one window per source configuration with the shared heartbeat, lease and grace period and a configurable two-minute execution timeout. A replacement checks stored candles and empty-window records before fetching the saved bounds. It skips fully covered windows and keeps the request within the current lookback. The candle writes or empty-window record and the removal of the claim commit together. An ordinary provider failure leaves the gap eligible for the next scan.
 
 ## Authentication and authorization
 
@@ -249,10 +265,21 @@ Koanf loads `.env` first and lets process environment override. The important ke
 | `MACRO_TERMINAL_DATABASE_*` | PostgreSQL connection; separate API/worker pool caps |
 | `MACRO_TERMINAL_REDIS_URL` | Redis |
 | `MACRO_TERMINAL_AHNLICH_DB_ADDR` | Ahnlich DB gRPC address |
+| `MACRO_TERMINAL_AHNLICH_AI_ADDR` | Ahnlich AI gRPC address |
+| `MACRO_TERMINAL_WORKER_ENRICHMENT_TIMEOUT` | Enrichment attempt timeout as a Go duration, default `2m` |
+| `MACRO_TERMINAL_WORKER_HYDRATION_TIMEOUT` | Hydration attempt timeout as a Go duration, default `2m` |
+| `MACRO_TERMINAL_WORKER_INDEXING_TIMEOUT` | Indexing attempt timeout as a Go duration, default `2m` |
+| `MACRO_TERMINAL_WORKER_CLUSTERING_TIMEOUT` | Clustering attempt timeout as a Go duration, default `2m` |
+| `MACRO_TERMINAL_WORKER_NOTIFICATION_FANOUT_TIMEOUT` | Notification fan-out attempt timeout as a Go duration, default `2m` |
+| `MACRO_TERMINAL_WORKER_WEBHOOK_DELIVERY_TIMEOUT` | Webhook delivery attempt timeout as a Go duration, default `45s` |
 | `MACRO_TERMINAL_AUTH_*` | Authlier base URL, client URL, trusted origins/proxies, OTP HMAC secret |
-| `MACRO_TERMINAL_AI_API_KEY` | Gemini key; vector work is skipped entirely without it |
+| `MACRO_TERMINAL_AI_API_KEY` | Gemini key for enrichment and explanations |
 | `MACRO_TERMINAL_AI_MODEL` / `_EXPLANATION_MODEL` / `_EMBEDDING_MODEL` | Model overrides |
 | `MACRO_TERMINAL_RESEND_*` | Transactional email (verification, password reset) |
+| `MACRO_TERMINAL_WORKER_EMAIL_DELIVERY_TIMEOUT` | Email delivery attempt timeout as a Go duration, default `45s` |
+| `MACRO_TERMINAL_WORKER_INGESTION_TIMEOUT` | Scheduled source ingestion attempt timeout as a Go duration, default `2m` |
+| `MACRO_TERMINAL_WORKER_BACKFILL_TIMEOUT` | Market backfill window attempt timeout as a Go duration, default `2m` |
+| `MACRO_TERMINAL_WORKER_RETENTION_TIMEOUT` | Retention batch or history purge attempt timeout as a Go duration, default `2m` |
 | `MACRO_TERMINAL_BACKFILL_*` | Market backfill windows |
 | `MACRO_TERMINAL_CLIENT_BASE_URL` | Public client origin for links in notifications |
 
@@ -277,6 +304,6 @@ Integration tests run against real PostgreSQL in Docker (`task test-integration`
 - Hydration never overwrites stored content with something shorter.
 - AI never writes links, never touches the unmapped queue, and never runs on a user's hot path — explanations are one-shot requests, tagging and embedding are background jobs.
 - Webhook URLs are encrypted at rest and never leave the server in plaintext.
-- Ahnlich is the vector layer. Embeddings are computed by Gemini and stored in Ahnlich; PostgreSQL holds no vectors.
+- Ahnlich AI computes embeddings and Ahnlich DB stores them. PostgreSQL holds authoritative article records.
 - Every outbound fetch goes through the SSRF-hardened transport.
 - Refetching a source is always idempotent — identity is stable, publication dates never move.

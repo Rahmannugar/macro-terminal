@@ -3,16 +3,149 @@
 package integration_test
 
 import (
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/Rahmannugar/macro-terminal/server/internal/common/ids"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/database/testdb"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
+	"github.com/Rahmannugar/macro-terminal/server/internal/notification/models"
 	notificationrepositories "github.com/Rahmannugar/macro-terminal/server/internal/notification/repositories"
+	retentionrepositories "github.com/Rahmannugar/macro-terminal/server/internal/retention/repositories"
 	sourcemodels "github.com/Rahmannugar/macro-terminal/server/internal/sources/models"
 	sourcerepositories "github.com/Rahmannugar/macro-terminal/server/internal/sources/repositories"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+func TestNotificationFanOutRecovery(t *testing.T) {
+	ctx := t.Context()
+	pool := testdb.OpenMigratedDatabase(t)
+	repo := notificationrepositories.NewRepository(pool)
+	source, err := sourcerepositories.NewSourceRepository(pool).UpsertSource(ctx, sourcemodels.Source{
+		ID: testID(t), Name: "Fan-out recovery", Type: "news",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	usd := seedEntity(t, pool, "USD", "United States Dollar", "currency")
+	gbp := seedEntity(t, pool, "GBP", "British Pound", "currency")
+	pair := seedPair(t, pool, gbp, usd, "GBP/USD")
+	user := seedUser(t, pool, "notification-recovery")
+	for _, channel := range []string{"in-app", "slack"} {
+		seedChannel(t, pool, user, channel)
+		seedAlert(t, pool, user, "new_article", pair, channel)
+	}
+	article := seedArticle(t, pool, source.ID, "Stored article", "https://example.test/fan-out-recovery")
+	seedArticleEntity(t, pool, article, usd)
+	exec := func(query string, params ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, query, params...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	storedID := testID(t)
+	exec(`INSERT INTO notifications (id,user_id,type,entity_pair_id,subject_type,subject_id,channel,title,read_at)
+	      VALUES ($1,$2,'new_article',$3,'article',$4,'in-app','Previously recorded',now())`, storedID, user, pair, article)
+	if n, err := repo.EnqueueMissingArticleNotifications(ctx, 16); err != nil || n != 1 {
+		t.Fatalf("enqueue = %d, %v", n, err)
+	}
+	claim := func() models.ClaimedJob {
+		t.Helper()
+		jobs, err := repo.ClaimBatch(ctx, 1, time.Minute)
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("claim = %v, %v", jobs, err)
+		}
+		return jobs[0]
+	}
+	old := claim()
+	exec(`UPDATE outbox SET lease_until=now()-interval '1 minute' WHERE id=$1`, old.ID)
+	if n, err := repo.ReclaimStaleNotificationJobs(ctx); err != nil || n != 1 {
+		t.Fatalf("recover expired job = %d, %v", n, err)
+	}
+	current := claim()
+	if current.ID != old.ID || current.AttemptID == old.AttemptID {
+		t.Fatalf("unexpected replacement: %v", current)
+	}
+	if err := repo.Heartbeat(ctx, old); !errors.Is(err, joblease.ErrLost) {
+		t.Fatalf("old heartbeat = %v", err)
+	}
+	if got, err := repo.CommitFanOut(ctx, old); !errors.Is(err, joblease.ErrLost) || got != (models.FanOutResult{}) {
+		t.Fatalf("old commit = %v, %v", got, err)
+	}
+	if err := repo.Fail(ctx, old, 8, "old attempt"); !errors.Is(err, joblease.ErrLost) {
+		t.Fatalf("old retry = %v", err)
+	}
+	exec(`CREATE FUNCTION delay_fanout_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+	      BEGIN PERFORM pg_sleep(1.25); RETURN NEW; END $$;
+	      CREATE TRIGGER delay_fanout_fixture BEFORE INSERT ON notifications
+	      FOR EACH ROW WHEN (NEW.channel = 'slack') EXECUTE FUNCTION delay_fanout_fixture();`)
+	exec(`UPDATE outbox SET execution_deadline=clock_timestamp()+interval '1 second' WHERE id=$1`, current.ID)
+	if got, err := repo.CommitFanOut(ctx, current); !errors.Is(err, joblease.ErrLost) || got != (models.FanOutResult{}) {
+		t.Fatalf("expired transaction = %v, %v", got, err)
+	}
+	var notifications int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM notifications WHERE subject_id=$1`, article).Scan(&notifications); err != nil || notifications != 1 {
+		t.Fatalf("notifications after rollback = %d, %v", notifications, err)
+	}
+	exec(`DROP TRIGGER delay_fanout_fixture ON notifications`)
+	exec(`UPDATE outbox SET execution_deadline=now()-interval '1 minute' WHERE id=$1`, current.ID)
+	if n, err := repo.ReclaimStaleNotificationJobs(ctx); err != nil || n != 1 {
+		t.Fatalf("recover timed-out job = %d, %v", n, err)
+	}
+	current = claim()
+	if got, err := repo.CommitFanOut(ctx, current); err != nil || got.Created != 1 || got.Reused != 1 {
+		t.Fatalf("committed fan-out = %v, %v", got, err)
+	}
+	var read bool
+	var title, status string
+	if err := pool.QueryRow(ctx, `SELECT title, read_at IS NOT NULL FROM notifications WHERE id=$1`, storedID).Scan(&title, &read); err != nil || !read || title != "Previously recorded" {
+		t.Fatalf("reused row = %q, read=%v, error=%v", title, read, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT status FROM outbox WHERE id=$1`, current.ID).Scan(&status); err != nil || status != "done" {
+		t.Fatalf("finished job = %s, %v", status, err)
+	}
+	if n, err := repo.EnqueueWebhookDeliveries(ctx, 16); err != nil || n != 1 {
+		t.Fatalf("existing webhook discovery = %d, %v", n, err)
+	}
+	if n, err := repo.EnqueueWebhookDeliveries(ctx, 16); err != nil || n != 0 {
+		t.Fatalf("repeat webhook discovery = %d, %v", n, err)
+	}
+	webhooks, err := repo.ClaimWebhookBatch(ctx, 1, time.Minute)
+	if err != nil || len(webhooks) != 1 {
+		t.Fatalf("claim webhook = %v, %v", webhooks, err)
+	}
+	previous := webhooks[0]
+	exec(`UPDATE outbox SET lease_until=now()-interval '1 minute' WHERE id=$1`, previous.ID)
+	if n, err := repo.ReclaimStaleWebhookJobs(ctx); err != nil || n != 1 {
+		t.Fatalf("reclaim webhook = %d, %v", n, err)
+	}
+	webhooks, err = repo.ClaimWebhookBatch(ctx, 1, time.Minute)
+	if err != nil || len(webhooks) != 1 || webhooks[0].AttemptID == previous.AttemptID || webhooks[0].Attempts != 2 {
+		t.Fatalf("retry webhook = %v, %v", webhooks, err)
+	}
+	if err := repo.CompleteWebhookJob(ctx, previous); !errors.Is(err, joblease.ErrLost) {
+		t.Fatalf("stale completion = %v", err)
+	}
+	if err := repo.CompleteWebhookJob(ctx, webhooks[0]); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE outbox SET updated_at=now()-interval '15 days' WHERE id=$1`, previous.ID)
+	retention := retentionrepositories.NewRepository(pool)
+	cutoff := time.Now().AddDate(0, 0, -14)
+	if n, err := retention.PurgeDoneOutboxRows(ctx, cutoff); err != nil || n != 0 {
+		t.Fatalf("purged disposition for existing notification = %d, %v", n, err)
+	}
+	if n, err := repo.EnqueueWebhookDeliveries(ctx, 16); err != nil || n != 0 {
+		t.Fatalf("rediscovered completed webhook = %d, %v", n, err)
+	}
+	exec(`DELETE FROM notifications WHERE id=$1`, previous.NotificationID)
+	if n, err := retention.PurgeDoneOutboxRows(ctx, cutoff); err != nil || n != 1 {
+		t.Fatalf("purge after notification deletion = %d, %v", n, err)
+	}
+}
 
 func TestArticleNotificationFanOut(t *testing.T) {
 	pool := testdb.OpenMigratedDatabase(t)
@@ -57,7 +190,7 @@ func TestArticleNotificationFanOut(t *testing.T) {
 		t.Fatalf("repeat enqueue = %d, want 0 (the queued row blocks requeueing)", queued)
 	}
 
-	claimed, err := repository.ClaimBatch(t.Context(), 16)
+	claimed, err := repository.ClaimBatch(t.Context(), 16, time.Minute)
 	if err != nil {
 		t.Fatalf("claim batch: %v", err)
 	}
@@ -69,31 +202,9 @@ func TestArticleNotificationFanOut(t *testing.T) {
 		t.Fatalf("claimed = %+v, want the article subject on attempt 1", work)
 	}
 
-	subject, err := repository.ArticleSubject(t.Context(), work.SubjectID)
-	if err != nil {
-		t.Fatalf("article subject: %v", err)
-	}
-	if subject.Title != "Fed holds rates steady" {
-		t.Errorf("subject title = %q, want the seeded headline", subject.Title)
-	}
-
-	created, err := repository.FanOutArticle(t.Context(), subject.ID, subject.Title)
-	if err != nil {
-		t.Fatalf("fan out article: %v", err)
-	}
-	if created != 1 {
-		t.Fatalf("fan-out created = %d, want 1 (only the alert whose channel is enabled, only the affected pair)", created)
-	}
-	repeated, err := repository.FanOutArticle(t.Context(), subject.ID, subject.Title)
-	if err != nil {
-		t.Fatalf("repeat fan out: %v", err)
-	}
-	if repeated != 0 {
-		t.Fatalf("repeat fan-out = %d, want 0 (notifications are deduplicated)", repeated)
-	}
-
-	if err := repository.Complete(t.Context(), work.ID); err != nil {
-		t.Fatalf("complete: %v", err)
+	fanned, err := repository.CommitFanOut(t.Context(), work)
+	if err != nil || fanned.Created != 1 || fanned.Reused != 0 {
+		t.Fatalf("fan out article = %v, %v, want one notification for the affected pair and enabled channel", fanned, err)
 	}
 	queued, err = repository.EnqueueMissingArticleNotifications(t.Context(), 16)
 	if err != nil {
@@ -177,7 +288,7 @@ func TestCalendarEventNotificationFanOut(t *testing.T) {
 		t.Fatalf("first enqueue = %d, want 1 (the mapped event)", queued)
 	}
 
-	claimed, err := repository.ClaimBatch(t.Context(), 16)
+	claimed, err := repository.ClaimBatch(t.Context(), 16, time.Minute)
 	if err != nil {
 		t.Fatalf("claim batch: %v", err)
 	}
@@ -189,31 +300,19 @@ func TestCalendarEventNotificationFanOut(t *testing.T) {
 		t.Fatalf("claimed = %+v, want the calendar event subject", work)
 	}
 
-	subject, err := repository.CalendarEventSubject(t.Context(), work.SubjectID)
-	if err != nil {
-		t.Fatalf("calendar event subject: %v", err)
+	fanned, err := repository.CommitFanOut(t.Context(), work)
+	if err != nil || fanned.Created != 1 || fanned.Reused != 0 {
+		t.Fatalf("fan out calendar event = %v, %v, want one notification", fanned, err)
 	}
-	if subject.Title != "CPI" {
-		t.Errorf("subject title = %q, want the indicator name", subject.Title)
-	}
-
-	created, err := repository.FanOutCalendarEvent(t.Context(), subject.ID, subject.Title)
-	if err != nil {
-		t.Fatalf("fan out calendar event: %v", err)
-	}
-	if created != 1 {
-		t.Fatalf("fan-out created = %d, want 1", created)
-	}
-
-	var storedType, storedChannel string
+	var storedType, storedChannel, storedTitle string
 	err = pool.QueryRow(t.Context(),
-		`SELECT type, channel FROM notifications
+		`SELECT type, channel, title FROM notifications
 		 WHERE subject_type = 'calendar_event' AND subject_id = $1`, eventID).
-		Scan(&storedType, &storedChannel)
+		Scan(&storedType, &storedChannel, &storedTitle)
 	if err != nil {
 		t.Fatalf("read notification: %v", err)
 	}
-	if storedType != "new_calendar_event" || storedChannel != "in-app" {
+	if storedType != "new_calendar_event" || storedChannel != "in-app" || storedTitle != "CPI" {
 		t.Errorf("notification type/channel = %q/%q, want new_calendar_event/in-app", storedType, storedChannel)
 	}
 }
@@ -231,17 +330,17 @@ func TestMissingNotificationSubjectFailsPermanently(t *testing.T) {
 		t.Fatalf("insert outbox row: %v", err)
 	}
 
-	claimed, err := repository.ClaimBatch(t.Context(), 16)
+	claimed, err := repository.ClaimBatch(t.Context(), 16, time.Minute)
 	if err != nil {
 		t.Fatalf("claim batch: %v", err)
 	}
 	if len(claimed) != 1 {
 		t.Fatalf("claimed = %d, want 1", len(claimed))
 	}
-	if _, err := repository.ArticleSubject(t.Context(), missingID); err == nil {
+	if _, err := repository.CommitFanOut(t.Context(), claimed[0]); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatal("article subject succeeded, want ErrNoRows for the missing subject")
 	}
-	if err := repository.FailPermanently(t.Context(), claimed[0].ID, "article not found"); err != nil {
+	if err := repository.FailPermanently(t.Context(), claimed[0], "article not found"); err != nil {
 		t.Fatalf("fail permanently: %v", err)
 	}
 

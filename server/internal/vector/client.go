@@ -8,13 +8,15 @@ import (
 )
 
 type Article struct {
-	ID          uuid.UUID
-	PublishedAt time.Time
-	Title       string
-	Content     string
+	ID             uuid.UUID
+	PublishedAt    time.Time
+	Title          string
+	Content        string
+	IndexStartedAt time.Time
 }
 
 type Indexer interface {
+	HasCurrentVector(ctx context.Context, article Article) (bool, error)
 	StoreArticle(ctx context.Context, article Article) error
 	// StoreArticles embeds the batch in as few provider calls as possible and
 	// stores each vector; the returned errors align with the input order
@@ -39,6 +41,7 @@ type Neighbor struct {
 }
 
 type Client interface {
+	ExistingArticleVectors(context.Context, []uuid.UUID) ([]uuid.UUID, error)
 	Indexer
 	Searcher
 }

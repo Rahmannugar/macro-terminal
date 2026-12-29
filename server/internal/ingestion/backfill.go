@@ -3,16 +3,13 @@ package ingestion
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
 	"strconv"
 	"time"
 
-	"github.com/Rahmannugar/macro-terminal/server/internal/common/ids"
 	marketmodels "github.com/Rahmannugar/macro-terminal/server/internal/market/models"
-	"github.com/Rahmannugar/macro-terminal/server/internal/normalization"
 	"github.com/Rahmannugar/macro-terminal/server/internal/sources/models"
 	"github.com/google/uuid"
 )
@@ -43,7 +40,10 @@ const (
 // BackfillCandleStore is the candle storage and gap bookkeeping the
 // backfill job needs; the market repository implements it.
 type BackfillCandleStore interface {
-	UpsertCandles(context.Context, []marketmodels.PersistCandle) (int64, error)
+	ClaimBackfillWindow(context.Context, marketmodels.BackfillClaim, time.Duration) (bool, error)
+	RecoverBackfillWindow(context.Context, marketmodels.BackfillClaim, time.Duration) (marketmodels.TimeWindow, bool, error)
+	RenewBackfillWindow(context.Context, marketmodels.BackfillClaim) error
+	CompleteBackfillWindow(context.Context, marketmodels.BackfillClaim, []marketmodels.PersistCandle, *marketmodels.TimeWindow) (int64, error)
 	CandleGaps(
 		context.Context,
 		uuid.UUID,
@@ -59,7 +59,6 @@ type BackfillCandleStore interface {
 		time.Time,
 		time.Time,
 	) ([]marketmodels.TimeWindow, error)
-	RecordBackfillCheck(context.Context, uuid.UUID, string, marketmodels.TimeWindow) error
 }
 
 // BackfillJob walks stored candle history and refetches the windows that
@@ -75,6 +74,7 @@ type BackfillJob struct {
 	fetcher        SourceFetcher
 	dailyDays      int
 	minuteDays     int
+	timeout        time.Duration
 	logger         *slog.Logger
 	now            func() time.Time
 }
@@ -86,6 +86,7 @@ func NewBackfillJob(
 	fetcher SourceFetcher,
 	dailyDays int,
 	minuteDays int,
+	timeout time.Duration,
 	logger *slog.Logger,
 ) *BackfillJob {
 	return &BackfillJob{
@@ -95,6 +96,7 @@ func NewBackfillJob(
 		fetcher:        fetcher,
 		dailyDays:      dailyDays,
 		minuteDays:     minuteDays,
+		timeout:        timeout,
 		logger:         logger,
 		now:            time.Now,
 	}
@@ -215,16 +217,14 @@ func (job *BackfillJob) backfillConfiguration(
 		return
 	}
 
-	var interval, minGap time.Duration
+	var interval time.Duration
 	var days int
 	switch metadata.Timeframe {
 	case "1min":
 		interval = time.Minute
-		minGap = time.Minute
 		days = job.minuteDays
 	case "1day":
 		interval = 24 * time.Hour
-		minGap = 24 * time.Hour
 		days = job.dailyDays
 	default:
 		return
@@ -243,213 +243,75 @@ func (job *BackfillJob) backfillConfiguration(
 	}
 
 	now := job.now()
-	rangeEnd := now
-	rangeStart := now.AddDate(0, 0, -days)
-	gaps, err := job.candles.CandleGaps(ctx, pairID, metadata.Timeframe, rangeStart, rangeEnd, minGap)
+	horizon := marketmodels.TimeWindow{From: now.AddDate(0, 0, -days), To: now}
+	claim := marketmodels.BackfillClaim{
+		ConfigurationID: configuration.ID,
+		EntityPairID:    pairID,
+		Timeframe:       metadata.Timeframe,
+		AttemptID:       uuid.New(),
+	}
+	recovered, reclaimed, err := job.candles.RecoverBackfillWindow(ctx, claim, job.timeout)
 	if err != nil {
-		if ctx.Err() == nil {
-			job.logger.ErrorContext(ctx, "Backfill gap lookup failed",
-				"event", "ingestion.backfill.failed",
-				"operation", "ingestion.backfill",
-				"source", configuration.SourceName,
-				"reason", "gap_lookup_failed",
-				"pair_symbol", metadata.PairSymbol,
-				"error", err,
-			)
-		}
+		job.logWindowError(ctx, configuration, claim, "recover_failed", err)
 		return
 	}
-	checks, err := job.candles.BackfillChecks(ctx, pairID, metadata.Timeframe, rangeStart, rangeEnd)
-	if err != nil {
-		if ctx.Err() == nil {
-			job.logger.ErrorContext(ctx, "Backfill check lookup failed",
-				"event", "ingestion.backfill.failed",
-				"operation", "ingestion.backfill",
-				"source", configuration.SourceName,
-				"reason", "check_lookup_failed",
-				"pair_symbol", metadata.PairSymbol,
-				"error", err,
-			)
+	used := 0
+	if reclaimed {
+		claim.Window = recovered
+		if !job.runWindow(ctx, configuration, metadata, claim, horizon, interval, true, stats) {
+			return
 		}
-		return
-	}
-	window, ok := largestUncovered(gaps, checks)
-	if !ok {
-		return
+		used++
 	}
 
-	for fetched := 0; fetched < backfillWindowsPerConfiguration; fetched++ {
+	window, due, err := job.uncoveredWindow(ctx, claim, horizon, interval)
+	if err != nil {
+		job.logWindowError(ctx, configuration, claim, "gap_scan_failed", err)
+		return
+	}
+	if !due {
+		return
+	}
+	for ; used < backfillWindowsPerConfiguration && window.From.Before(window.To); used++ {
 		if ctx.Err() != nil {
 			return
 		}
-		if fetched > 0 {
-			if err := sleepContext(ctx, backfillPacingSeconds*time.Second); err != nil {
-				return
-			}
-		}
-		fetchTo := window.From.Add(time.Duration(maxBars) * interval)
-		if fetchTo.After(window.To) {
-			fetchTo = window.To
-		}
-		filled, empty, ok := job.backfillWindow(ctx, configuration, metadata, pairID, window.From, fetchTo)
-		if !ok {
+		if used > 0 && sleepContext(ctx, backfillPacingSeconds*time.Second) != nil {
 			return
 		}
-		stats.windows++
-		if empty {
-			stats.empty++
+		claim.AttemptID = uuid.New()
+		claim.Window = marketmodels.TimeWindow{
+			From: window.From,
+			To:   earlierTime(window.From.Add(time.Duration(maxBars)*interval), window.To),
 		}
-		stats.candles += filled
-		window.From = fetchTo
-		if !window.From.Before(window.To) {
+		claimed, err := job.candles.ClaimBackfillWindow(ctx, claim, job.timeout)
+		if err != nil {
+			job.logWindowError(ctx, configuration, claim, "claim_failed", err)
 			return
 		}
+		if !claimed || !job.runWindow(ctx, configuration, metadata, claim, horizon, interval, false, stats) {
+			return
+		}
+		window.From = claim.Window.To
 	}
 }
 
-// backfillWindow fetches and stores one window. ok is false when the
-// configuration should stop for this pass: the window could not be built,
-// fetched, parsed, or stored.
-func (job *BackfillJob) backfillWindow(
-	ctx context.Context,
-	configuration models.SourceConfigurationWithSource,
-	metadata *candleMetadata,
-	pairID uuid.UUID,
-	from, to time.Time,
-) (candles int64, empty bool, ok bool) {
-	started := job.now()
-	windowed, err := windowedConfiguration(configuration, metadata.Provider, from, to)
+func (job *BackfillJob) uncoveredWindow(
+	ctx context.Context, claim marketmodels.BackfillClaim, bounds marketmodels.TimeWindow, interval time.Duration,
+) (marketmodels.TimeWindow, bool, error) {
+	gaps, err := job.candles.CandleGaps(ctx, claim.EntityPairID, claim.Timeframe, bounds.From, bounds.To, interval)
 	if err != nil {
-		job.logger.ErrorContext(ctx, "Backfill window configuration failed",
-			"event", "ingestion.backfill.failed",
-			"operation", "ingestion.backfill",
-			"source", configuration.SourceName,
-			"reason", "window_configuration_failed",
-			"pair_symbol", metadata.PairSymbol,
-			"error", err,
-		)
-		return 0, false, false
+		return marketmodels.TimeWindow{}, false, fmt.Errorf("read candle gaps: %w", err)
 	}
-	result, err := job.fetcher.Fetch(ctx, windowed)
+	if len(gaps) == 0 {
+		return marketmodels.TimeWindow{}, false, nil
+	}
+	checks, err := job.candles.BackfillChecks(ctx, claim.EntityPairID, claim.Timeframe, bounds.From, bounds.To)
 	if err != nil {
-		switch {
-		case ctx.Err() != nil:
-		case errors.Is(err, ErrCircuitOpen), errors.Is(err, ErrSecretMissing):
-			job.logger.WarnContext(ctx, "Backfill window skipped",
-				"event", "ingestion.backfill.skipped",
-				"operation", "ingestion.backfill",
-				"source", configuration.SourceName,
-				"pair_symbol", metadata.PairSymbol,
-				"circuit_open", errors.Is(err, ErrCircuitOpen),
-				"missing_secret", errors.Is(err, ErrSecretMissing),
-			)
-		default:
-			job.logger.ErrorContext(ctx, "Backfill window fetch failed",
-				"event", "ingestion.backfill.failed",
-				"operation", "ingestion.backfill",
-				"source", configuration.SourceName,
-				"pair_symbol", metadata.PairSymbol,
-				"timeframe", metadata.Timeframe,
-				"malformed", errors.Is(err, ErrMalformed),
-				"error", err,
-			)
-		}
-		return 0, false, false
+		return marketmodels.TimeWindow{}, false, fmt.Errorf("read empty window checks: %w", err)
 	}
-	batch, err := normalization.Candles(metadata.Provider, result.Body)
-	if err != nil {
-		job.logger.ErrorContext(ctx, "Backfill window payload unparsable",
-			"event", "ingestion.backfill.failed",
-			"operation", "ingestion.backfill",
-			"source", configuration.SourceName,
-			"reason", "parse_failed",
-			"pair_symbol", metadata.PairSymbol,
-			"error", err,
-		)
-		return 0, false, false
-	}
-	if len(batch.Candles) == 0 {
-		if err := job.candles.RecordBackfillCheck(ctx, pairID, metadata.Timeframe, marketmodels.TimeWindow{From: from, To: to}); err != nil {
-			if ctx.Err() == nil {
-				job.logger.ErrorContext(ctx, "Backfill check store failed",
-					"event", "ingestion.backfill.failed",
-					"operation", "ingestion.backfill",
-					"source", configuration.SourceName,
-					"reason", "check_store_failed",
-					"pair_symbol", metadata.PairSymbol,
-					"error", err,
-				)
-			}
-			return 0, false, false
-		}
-		job.logger.InfoContext(ctx, "Backfill window empty",
-			"event", "ingestion.backfill.empty",
-			"operation", "ingestion.backfill",
-			"source", configuration.SourceName,
-			"pair_symbol", metadata.PairSymbol,
-			"timeframe", metadata.Timeframe,
-			"window_from", from,
-			"window_to", to,
-		)
-		return 0, true, true
-	}
-
-	entries := make([]marketmodels.PersistCandle, 0, len(batch.Candles))
-	for _, candle := range batch.Candles {
-		id, err := ids.New()
-		if err != nil {
-			job.logger.ErrorContext(ctx, "Backfill candle id generation failed",
-				"event", "ingestion.backfill.failed",
-				"operation", "ingestion.backfill",
-				"source", configuration.SourceName,
-				"reason", "id_failed",
-				"pair_symbol", metadata.PairSymbol,
-				"error", err,
-			)
-			return 0, false, false
-		}
-		entries = append(entries, marketmodels.PersistCandle{
-			ID:           id,
-			SourceID:     configuration.SourceID,
-			EntityPairID: pairID,
-			Timeframe:    metadata.Timeframe,
-			Timestamp:    candle.Timestamp,
-			Open:         candle.Open,
-			High:         candle.High,
-			Low:          candle.Low,
-			Close:        candle.Close,
-		})
-	}
-	upserted, err := job.candles.UpsertCandles(ctx, entries)
-	if err != nil {
-		if ctx.Err() == nil {
-			job.logger.ErrorContext(ctx, "Backfill candle store failed",
-				"event", "ingestion.backfill.failed",
-				"operation", "ingestion.backfill",
-				"source", configuration.SourceName,
-				"reason", "store_failed",
-				"pair_symbol", metadata.PairSymbol,
-				"error", err,
-			)
-		}
-		return 0, false, false
-	}
-	job.logger.InfoContext(ctx, "Backfilled candles",
-		"event", "ingestion.backfill.persisted",
-		"operation", "ingestion.backfill",
-		"source", configuration.SourceName,
-		"pair_symbol", metadata.PairSymbol,
-		"timeframe", metadata.Timeframe,
-		"provider", metadata.Provider,
-		"candles", upserted,
-		"malformed", batch.Malformed,
-		"window_from", from,
-		"window_to", to,
-		"attempts", result.Attempts,
-		"status_code", result.StatusCode,
-		"duration_ms", job.now().Sub(started).Milliseconds(),
-	)
-	return upserted, false, true
+	window, due := largestUncovered(gaps, checks)
+	return window, due, nil
 }
 
 // windowedConfiguration rewrites one candle configuration into a provider

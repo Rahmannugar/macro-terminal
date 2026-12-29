@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/Rahmannugar/macro-terminal/server/internal/common/paging"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/telemetry"
 	"github.com/Rahmannugar/macro-terminal/server/internal/notification/models"
 	notificationdb "github.com/Rahmannugar/macro-terminal/server/internal/notification/repositories/generated"
 	"github.com/google/uuid"
@@ -29,6 +31,7 @@ func (repository *Repository) EnqueueMissingArticleNotifications(ctx context.Con
 	if err != nil {
 		return 0, fmt.Errorf("enqueue missing article notifications: %w", err)
 	}
+	telemetry.Transition(ctx, "notification_fanout", "enqueued", queued)
 	return queued, nil
 }
 
@@ -37,106 +40,144 @@ func (repository *Repository) EnqueueMissingCalendarEventNotifications(ctx conte
 	if err != nil {
 		return 0, fmt.Errorf("enqueue missing calendar event notifications: %w", err)
 	}
+	telemetry.Transition(ctx, "notification_fanout", "enqueued", queued)
 	return queued, nil
 }
 
 func (repository *Repository) ReclaimStaleNotificationJobs(ctx context.Context) (int64, error) {
-	reclaimed, err := repository.queries.ReclaimStaleNotificationJobs(ctx)
+	reclaimed, err := repository.queries.ReclaimStaleNotificationJobs(ctx, joblease.RecoveryGrace.Seconds())
 	if err != nil {
 		return 0, fmt.Errorf("reclaim stale notification jobs: %w", err)
+	}
+	if reclaimed > 0 {
+		telemetry.Transition(ctx, "notification_fanout", "reclaimed", reclaimed)
 	}
 	return reclaimed, nil
 }
 
-func (repository *Repository) ClaimBatch(ctx context.Context, limit int32) ([]models.ClaimedJob, error) {
-	rows, err := repository.queries.ClaimNotificationBatch(ctx, limit)
+func (repository *Repository) ClaimBatch(ctx context.Context, limit int32, timeout time.Duration) ([]models.ClaimedJob, error) {
+	attemptID := uuid.New()
+	rows, err := repository.queries.ClaimNotificationBatch(ctx, notificationdb.ClaimNotificationBatchParams{
+		ClaimID: attemptID, BatchLimit: limit, LeaseSeconds: joblease.LeaseDuration.Seconds(), TimeoutSeconds: timeout.Seconds(),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("claim notification batch: %w", err)
 	}
 	claimed := make([]models.ClaimedJob, 0, len(rows))
 	for _, row := range rows {
+		telemetry.Claimed(ctx, "notification_fanout", row.WaitSeconds)
 		claimed = append(claimed, models.ClaimedJob{
 			ID:          row.ID,
-			SubjectType: row.SubjectType,
+			AttemptID:   attemptID,
 			SubjectID:   row.SubjectID,
+			SubjectType: row.SubjectType,
 			Attempts:    row.Attempts,
 		})
 	}
 	return claimed, nil
 }
 
-func (repository *Repository) Complete(ctx context.Context, id uuid.UUID) error {
-	if err := repository.queries.CompleteNotificationJob(ctx, id); err != nil {
-		return fmt.Errorf("complete notification job: %w", err)
-	}
-	return nil
-}
-
-func (repository *Repository) Fail(ctx context.Context, id uuid.UUID, maxAttempts int32, cause string) error {
-	err := repository.queries.FailNotificationJob(ctx, notificationdb.FailNotificationJobParams{
-		ID:        id,
-		Attempts:  maxAttempts,
-		LastError: &cause,
+func (repository *Repository) Heartbeat(ctx context.Context, work models.ClaimedJob) error {
+	rows, err := repository.queries.HeartbeatNotificationClaim(ctx, notificationdb.HeartbeatNotificationClaimParams{
+		ID: work.ID, ClaimID: work.AttemptID, LeaseSeconds: joblease.LeaseDuration.Seconds(),
 	})
 	if err != nil {
-		return fmt.Errorf("fail notification job: %w", err)
+		return fmt.Errorf("heartbeat notification fan-out claim: %w", err)
+	}
+	if rows == 0 {
+		return joblease.ErrLost
 	}
 	return nil
 }
 
-func (repository *Repository) FailPermanently(ctx context.Context, id uuid.UUID, cause string) error {
-	err := repository.queries.FailNotificationJobPermanently(ctx, notificationdb.FailNotificationJobPermanentlyParams{
-		ID:        id,
-		LastError: &cause,
-	})
+func complete(ctx context.Context, queries *notificationdb.Queries, work models.ClaimedJob) (string, error) {
+	status, err := queries.CompleteNotificationJob(ctx, notificationdb.CompleteNotificationJobParams{ID: work.ID, ClaimID: work.AttemptID})
 	if err != nil {
-		return fmt.Errorf("fail notification job permanently: %w", err)
+		return "", fmt.Errorf("complete notification job: %w", claimError(err))
 	}
-	return nil
+	return status, nil
 }
 
-func (repository *Repository) ArticleSubject(ctx context.Context, id uuid.UUID) (models.Subject, error) {
-	row, err := repository.queries.GetNotificationSubjectForArticle(ctx, id)
+func claimError(err error) error {
 	if errors.Is(err, pgx.ErrNoRows) {
-		return models.Subject{}, fmt.Errorf("article %s: %w", id, pgx.ErrNoRows)
+		return joblease.ErrLost
 	}
-	if err != nil {
-		return models.Subject{}, fmt.Errorf("get article notification subject: %w", err)
-	}
-	return models.Subject{ID: row.ID, Title: row.Title}, nil
+	return err
 }
 
-func (repository *Repository) CalendarEventSubject(ctx context.Context, id uuid.UUID) (models.Subject, error) {
-	row, err := repository.queries.GetNotificationSubjectForCalendarEvent(ctx, id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return models.Subject{}, fmt.Errorf("calendar event %s: %w", id, pgx.ErrNoRows)
-	}
-	if err != nil {
-		return models.Subject{}, fmt.Errorf("get calendar event notification subject: %w", err)
-	}
-	return models.Subject{ID: row.ID, Title: row.Title}, nil
-}
-
-func (repository *Repository) FanOutArticle(ctx context.Context, articleID uuid.UUID, title string) (int64, error) {
-	created, err := repository.queries.FanOutArticleNotifications(ctx, notificationdb.FanOutArticleNotificationsParams{
-		SubjectID: articleID,
-		Title:     title,
+func (repository *Repository) Fail(ctx context.Context, work models.ClaimedJob, maxAttempts int32, cause string) error {
+	status, err := repository.queries.FailNotificationJob(ctx, notificationdb.FailNotificationJobParams{
+		ID: work.ID, ClaimID: work.AttemptID, MaxAttempts: maxAttempts, LastError: &cause,
 	})
 	if err != nil {
-		return 0, fmt.Errorf("fan out article notifications: %w", err)
+		return fmt.Errorf("fail notification job: %w", claimError(err))
 	}
-	return created, nil
+	telemetry.JobResult(ctx, "notification_fanout", status, work.ID)
+	return nil
 }
 
-func (repository *Repository) FanOutCalendarEvent(ctx context.Context, eventID uuid.UUID, title string) (int64, error) {
-	created, err := repository.queries.FanOutCalendarEventNotifications(ctx, notificationdb.FanOutCalendarEventNotificationsParams{
-		SubjectID: eventID,
-		Title:     title,
+func (repository *Repository) FailPermanently(ctx context.Context, work models.ClaimedJob, cause string) error {
+	status, err := repository.queries.FailNotificationJobPermanently(ctx, notificationdb.FailNotificationJobPermanentlyParams{
+		ID: work.ID, ClaimID: work.AttemptID, LastError: &cause,
 	})
 	if err != nil {
-		return 0, fmt.Errorf("fan out calendar event notifications: %w", err)
+		return fmt.Errorf("fail notification job permanently: %w", claimError(err))
 	}
-	return created, nil
+	telemetry.JobResult(ctx, "notification_fanout", status, work.ID)
+	return nil
+}
+
+func (repository *Repository) CommitFanOut(ctx context.Context, work models.ClaimedJob) (models.FanOutResult, error) {
+	var result models.FanOutResult
+	var status string
+	err := pgx.BeginFunc(ctx, repository.pool, func(tx pgx.Tx) error {
+		queries := repository.queries.WithTx(tx)
+		if _, err := queries.LockNotificationClaim(ctx, notificationdb.LockNotificationClaimParams{ID: work.ID, ClaimID: work.AttemptID}); err != nil {
+			return claimError(err)
+		}
+		var err error
+		result, err = fanOut(ctx, queries, work)
+		if err != nil {
+			return err
+		}
+		status, err = complete(ctx, queries, work)
+		return err
+	})
+	if err != nil {
+		return models.FanOutResult{}, err
+	}
+	telemetry.JobResult(ctx, "notification_fanout", status, work.ID)
+	if result.Reused > 0 {
+		telemetry.Transition(ctx, "notification_fanout", "reconciled", 1)
+	}
+	return result, nil
+}
+
+func fanOut(ctx context.Context, queries *notificationdb.Queries, work models.ClaimedJob) (models.FanOutResult, error) {
+	switch work.SubjectType {
+	case "article":
+		subject, err := queries.GetNotificationSubjectForArticle(ctx, work.SubjectID)
+		if err != nil {
+			return models.FanOutResult{}, fmt.Errorf("get article notification subject: %w", err)
+		}
+		result, err := queries.FanOutArticleNotifications(ctx, notificationdb.FanOutArticleNotificationsParams{SubjectID: subject.ID, Title: subject.Title})
+		if err != nil {
+			return models.FanOutResult{}, fmt.Errorf("fan out article notifications: %w", err)
+		}
+		return models.FanOutResult{Created: result.Created, Reused: result.Eligible - result.Created}, nil
+	case "calendar_event":
+		subject, err := queries.GetNotificationSubjectForCalendarEvent(ctx, work.SubjectID)
+		if err != nil {
+			return models.FanOutResult{}, fmt.Errorf("get calendar event notification subject: %w", err)
+		}
+		result, err := queries.FanOutCalendarEventNotifications(ctx, notificationdb.FanOutCalendarEventNotificationsParams{SubjectID: subject.ID, Title: subject.Title})
+		if err != nil {
+			return models.FanOutResult{}, fmt.Errorf("fan out calendar event notifications: %w", err)
+		}
+		return models.FanOutResult{Created: result.Created, Reused: result.Eligible - result.Created}, nil
+	default:
+		return models.FanOutResult{}, fmt.Errorf("unknown notification subject type %q", work.SubjectType)
+	}
 }
 
 func (repository *Repository) ListUserNotificationsPage(
@@ -319,22 +360,30 @@ func (repository *Repository) EnqueueWebhookDeliveries(ctx context.Context, limi
 }
 
 func (repository *Repository) ReclaimStaleWebhookJobs(ctx context.Context) (int64, error) {
-	reclaimed, err := repository.queries.ReclaimStaleWebhookJobs(ctx)
+	reclaimed, err := repository.queries.ReclaimStaleWebhookJobs(ctx, joblease.RecoveryGrace.Seconds())
 	if err != nil {
 		return 0, fmt.Errorf("reclaim stale webhook jobs: %w", err)
+	}
+	if reclaimed > 0 {
+		telemetry.Transition(ctx, "webhook_delivery", "reclaimed", reclaimed)
 	}
 	return reclaimed, nil
 }
 
-func (repository *Repository) ClaimWebhookBatch(ctx context.Context, limit int32) ([]models.WebhookClaim, error) {
-	rows, err := repository.queries.ClaimWebhookBatch(ctx, limit)
+func (repository *Repository) ClaimWebhookBatch(ctx context.Context, limit int32, timeout time.Duration) ([]models.WebhookClaim, error) {
+	attemptID := uuid.New()
+	rows, err := repository.queries.ClaimWebhookBatch(ctx, notificationdb.ClaimWebhookBatchParams{
+		ClaimID: attemptID, BatchLimit: limit, LeaseSeconds: joblease.LeaseDuration.Seconds(), TimeoutSeconds: timeout.Seconds(),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("claim webhook batch: %w", err)
 	}
 	claimed := make([]models.WebhookClaim, 0, len(rows))
 	for _, row := range rows {
+		telemetry.Claimed(ctx, "webhook_delivery", row.WaitSeconds)
 		claimed = append(claimed, models.WebhookClaim{
 			ID:             row.ID,
+			AttemptID:      attemptID,
 			NotificationID: row.NotificationID,
 			Attempts:       row.Attempts,
 		})
@@ -342,33 +391,47 @@ func (repository *Repository) ClaimWebhookBatch(ctx context.Context, limit int32
 	return claimed, nil
 }
 
-func (repository *Repository) CompleteWebhookJob(ctx context.Context, id uuid.UUID) error {
-	if err := repository.queries.CompleteWebhookJob(ctx, id); err != nil {
-		return fmt.Errorf("complete webhook job: %w", err)
+func (repository *Repository) HeartbeatWebhook(ctx context.Context, work models.WebhookClaim) error {
+	rows, err := repository.queries.HeartbeatWebhookClaim(ctx, notificationdb.HeartbeatWebhookClaimParams{
+		ID: work.ID, ClaimID: work.AttemptID, LeaseSeconds: joblease.LeaseDuration.Seconds(),
+	})
+	if err != nil {
+		return fmt.Errorf("heartbeat webhook delivery claim: %w", err)
+	}
+	if rows == 0 {
+		return joblease.ErrLost
 	}
 	return nil
 }
 
-func (repository *Repository) FailWebhookJob(ctx context.Context, id uuid.UUID, maxAttempts int32, cause string) error {
-	err := repository.queries.FailWebhookJob(ctx, notificationdb.FailWebhookJobParams{
-		ID:        id,
-		Attempts:  maxAttempts,
-		LastError: &cause,
-	})
+func (repository *Repository) CompleteWebhookJob(ctx context.Context, work models.WebhookClaim) error {
+	status, err := repository.queries.CompleteWebhookJob(ctx, notificationdb.CompleteWebhookJobParams{ID: work.ID, ClaimID: work.AttemptID})
 	if err != nil {
-		return fmt.Errorf("fail webhook job: %w", err)
+		return fmt.Errorf("complete webhook job: %w", claimError(err))
 	}
+	telemetry.JobResult(ctx, "webhook_delivery", status, work.ID)
 	return nil
 }
 
-func (repository *Repository) FailWebhookJobPermanently(ctx context.Context, id uuid.UUID, cause string) error {
-	err := repository.queries.FailWebhookJobPermanently(ctx, notificationdb.FailWebhookJobPermanentlyParams{
-		ID:        id,
-		LastError: &cause,
+func (repository *Repository) FailWebhookJob(ctx context.Context, work models.WebhookClaim, maxAttempts int32, cause string) error {
+	status, err := repository.queries.FailWebhookJob(ctx, notificationdb.FailWebhookJobParams{
+		ID: work.ID, ClaimID: work.AttemptID, MaxAttempts: maxAttempts, LastError: &cause,
 	})
 	if err != nil {
-		return fmt.Errorf("fail webhook job permanently: %w", err)
+		return fmt.Errorf("fail webhook job: %w", claimError(err))
 	}
+	telemetry.JobResult(ctx, "webhook_delivery", status, work.ID)
+	return nil
+}
+
+func (repository *Repository) FailWebhookJobPermanently(ctx context.Context, work models.WebhookClaim, cause string) error {
+	status, err := repository.queries.FailWebhookJobPermanently(ctx, notificationdb.FailWebhookJobPermanentlyParams{
+		ID: work.ID, ClaimID: work.AttemptID, LastError: &cause,
+	})
+	if err != nil {
+		return fmt.Errorf("fail webhook job permanently: %w", claimError(err))
+	}
+	telemetry.JobResult(ctx, "webhook_delivery", status, work.ID)
 	return nil
 }
 

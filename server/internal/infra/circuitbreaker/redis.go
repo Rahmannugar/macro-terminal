@@ -89,6 +89,7 @@ if not version then
   version = ARGV[1]
   redis.call('HSET', KEYS[1], 'version', version)
 end
+redis.call('HSETNX',KEYS[1],'scope',ARGV[4])
 local until_at = tonumber(redis.call('HGET', KEYS[1], 'until') or '0')
 if until_at > now then
   return cjson.encode({allowed=false, retry_ms=until_at-now, reason=redis.call('HGET',KEYS[1],'reason') or 'dependency_unavailable'})
@@ -152,7 +153,7 @@ func (breaker *Breaker) Acquire(ctx context.Context, scope string, policy Policy
 		return Permit{}, errors.New("invalid circuit policy or scope")
 	}
 	token := uuid.NewString()
-	raw, err := breaker.client.Eval(ctx, acquireScript, []string{stateKey(scope)}, token, policy.ProbeLease.Milliseconds(), ttl(policy).Milliseconds()).Text()
+	raw, err := breaker.client.Eval(ctx, acquireScript, []string{stateKey(scope)}, token, policy.ProbeLease.Milliseconds(), ttl(policy).Milliseconds(), scope).Text()
 	if err != nil {
 		breaker.logger.ErrorContext(ctx, "Circuit state unavailable", "event", "circuit.state_unavailable", "dependency_scope", scope, "error", err)
 		return Permit{}, &PauseError{Scope: scope, Reason: "circuit_store_unavailable", After: 30 * time.Second, Cause: err}
