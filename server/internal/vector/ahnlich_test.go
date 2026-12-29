@@ -62,6 +62,7 @@ func TestIndexReconciliationAndVersionGuard(t *testing.T) {
 		return &keyval.DbStoreEntry{
 			Key: &keyval.StoreKey{Key: make([]float32, articleDimensions)},
 			Value: &keyval.StoreValue{Value: map[string]*metadata.MetadataValue{
+				articleIDKey:        metadataValue(article.ID.String()),
 				indexVersionKey:     metadataValue(article.IndexStartedAt.UTC().Format(indexVersionFormat)),
 				inputFingerprintKey: metadataValue(articleFingerprint(article)),
 			}},
@@ -69,6 +70,14 @@ func TestIndexReconciliationAndVersionGuard(t *testing.T) {
 	}
 	db := &testDB{existing: []*keyval.DbStoreEntry{entry(old), entry(current)}}
 	store := &ahnlichStore{client: db}
+	missing := Article{ID: uuid.New()}
+	other := Article{ID: uuid.New(), Content: current.Content}
+	db.existing = append(db.existing, entry(other))
+	coverage, err := store.CurrentArticleVectors(t.Context(), []Article{old, other, missing})
+	if err != nil || coverage[old.ID] || !coverage[other.ID] || coverage[missing.ID] {
+		t.Fatalf("coverage = %v, %v", coverage, err)
+	}
+	db.existing = db.existing[:2]
 	if exists, err := store.HasCurrentVector(t.Context(), current); err != nil || !exists {
 		t.Fatalf("current vector = %v, %v", exists, err)
 	}

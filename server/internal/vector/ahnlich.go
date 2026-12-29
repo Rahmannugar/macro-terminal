@@ -119,8 +119,38 @@ func (store *ahnlichStore) HasCurrentVector(ctx context.Context, article Article
 		}
 		return false, fmt.Errorf("check existing article vector: %w", err)
 	}
-	entry := newestVector(existing.GetEntries())
-	return entry != nil && len(entry.GetKey().GetKey()) == articleDimensions && storeValueString(entry.Value, inputFingerprintKey) == articleFingerprint(article), nil
+	return currentVector(existing.GetEntries(), article), nil
+}
+
+func currentVector(entries []*keyval.DbStoreEntry, article Article) bool {
+	entry := newestVector(entries)
+	return entry != nil && len(entry.GetKey().GetKey()) == articleDimensions && storeValueString(entry.Value, inputFingerprintKey) == articleFingerprint(article)
+}
+
+func (store *ahnlichStore) CurrentArticleVectors(ctx context.Context, articles []Article) (map[uuid.UUID]bool, error) {
+	current := make(map[uuid.UUID]bool, len(articles))
+	for batch := range slices.Chunk(articles, 50) {
+		ids := make([]uuid.UUID, len(batch))
+		for i, article := range batch {
+			ids[i] = article.ID
+		}
+		result, err := store.client.GetPred(ctx, &dbquery.GetPred{Store: articleStore, Condition: articleIDsCondition(ids)})
+		if err != nil {
+			if store.articleStoreMissing(ctx) {
+				return current, nil
+			}
+			return nil, fmt.Errorf("check current article vectors: %w", err)
+		}
+		entries := make(map[string][]*keyval.DbStoreEntry, len(batch))
+		for _, entry := range result.GetEntries() {
+			id := storeValueString(entry.GetValue(), articleIDKey)
+			entries[id] = append(entries[id], entry)
+		}
+		for _, article := range batch {
+			current[article.ID] = currentVector(entries[article.ID.String()], article)
+		}
+	}
+	return current, nil
 }
 
 func (store *ahnlichStore) articleStoreMissing(ctx context.Context) bool {

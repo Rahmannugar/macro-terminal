@@ -42,6 +42,7 @@ type Neighbor struct {
 
 type Client interface {
 	ExistingArticleVectors(context.Context, []uuid.UUID) ([]uuid.UUID, error)
+	CurrentArticleVectors(context.Context, []Article) (map[uuid.UUID]bool, error)
 	Indexer
 	Searcher
 }

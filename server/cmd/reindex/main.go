@@ -17,6 +17,8 @@ import (
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/database"
 	"github.com/Rahmannugar/macro-terminal/server/internal/vector"
 	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -119,37 +121,23 @@ func checkBGE(ctx context.Context, cfg config.Config, repo *indexingrepositories
 		if len(rows) == 0 {
 			break
 		}
-		batch := make([]vector.Article, 0, len(rows))
+		page := make([]vector.Article, 0, len(rows))
 		for _, row := range rows {
 			article := vector.Article{ID: row.ID, Title: row.Title, Content: row.Content}
 			if row.PublishedAt != nil {
 				article.PublishedAt = *row.PublishedAt
 			}
-			current, err := client.HasCurrentVector(ctx, article)
-			if err != nil {
-				return fmt.Errorf("check prepared vector for article %s: %w", article.ID, err)
-			}
-			if current {
-				reused++
-				continue
-			}
-			if verifyOnly {
-				missing++
-				continue
-			}
-			batch = append(batch, article)
+			page = append(page, article)
 		}
-		if len(batch) > 0 {
-			failures, err := client.StoreArticles(ctx, batch)
-			if err != nil {
-				return err
-			}
-			for i, failure := range failures {
-				if failure != nil {
-					return fmt.Errorf("prepare vector for article %s: %w", batch[i].ID, failure)
-				}
-			}
-			indexed += len(batch)
+		pending, err := checkPage(ctx, client, page, verifyOnly)
+		if err != nil {
+			return err
+		}
+		reused += len(page) - pending
+		if verifyOnly {
+			missing += pending
+		} else {
+			indexed += pending
 		}
 		cursor = rows[len(rows)-1].ID
 	}
@@ -162,4 +150,64 @@ func checkBGE(ctx context.Context, cfg config.Config, repo *indexingrepositories
 	}
 	slog.InfoContext(ctx, "Prepared BGE vectors for enriched articles", "articles", indexed+reused, "indexed", indexed, "reused", reused)
 	return nil
+}
+
+func checkPage(ctx context.Context, client vector.Client, page []vector.Article, verifyOnly bool) (int, error) {
+	pending := -1
+	for attempt := 1; ; attempt++ {
+		current, err := client.CurrentArticleVectors(ctx, page)
+		if err == nil {
+			batch := make([]vector.Article, 0, len(page))
+			for _, article := range page {
+				if !current[article.ID] {
+					batch = append(batch, article)
+				}
+			}
+			if pending < 0 {
+				pending = len(batch)
+			}
+			if verifyOnly || len(batch) == 0 {
+				return pending, nil
+			}
+			var failures []error
+			failures, err = client.StoreArticles(ctx, batch)
+			for _, failure := range failures {
+				if failure == nil {
+					continue
+				}
+				if _, retry := retryDelay(failure); !retry {
+					return 0, failure
+				}
+				err = failure
+			}
+			if err == nil {
+				return pending, nil
+			}
+		}
+		delay, retry := retryDelay(err)
+		if !retry {
+			return 0, err
+		}
+		if attempt >= 8 {
+			return 0, fmt.Errorf("BGE page failed after %d attempts: %w", attempt, err)
+		}
+		delay = max(delay, time.Duration(attempt)*time.Second)
+		slog.WarnContext(ctx, "Retrying BGE page", "attempt", attempt, "delay_seconds", delay.Seconds())
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
+func retryDelay(err error) (time.Duration, bool) {
+	if pause, ok := circuitbreaker.Paused(err); ok {
+		return pause.After, true
+	}
+	switch status.Code(err) {
+	case codes.DeadlineExceeded, codes.Unavailable, codes.Internal:
+		return 0, true
+	}
+	return 0, false
 }
