@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/Rahmannugar/macro-terminal/server/internal/vector"
@@ -39,5 +40,14 @@ func TestPageRetriesOnlyMissingVectors(t *testing.T) {
 	indexed, err := checkPage(t.Context(), client, page, false)
 	if err != nil || indexed != 2 || len(client.writes) != 2 || client.writes[0] != 2 || client.writes[1] != 1 {
 		t.Fatalf("preparation = %d, %v, writes %v", indexed, err, client.writes)
+	}
+}
+
+func TestPageRetriesWrappedInferenceFailure(t *testing.T) {
+	for _, code := range []codes.Code{codes.Unavailable, codes.Unknown} {
+		err := fmt.Errorf("generate Ahnlich AI embedding: %w", status.Error(code, "inference failed"))
+		if _, retry := retryDelay(err); retry != (code == codes.Unavailable) {
+			t.Fatalf("retry for %s = %v", code, retry)
+		}
 	}
 }
