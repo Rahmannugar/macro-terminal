@@ -143,8 +143,8 @@ func TestExplainArticleSendsPromptAndReturnsText(t *testing.T) {
 		if err := json.Unmarshal(body, &received); err != nil {
 			t.Fatalf("decode request body: %v", err)
 		}
-		writer.Header().Set("Content-Type", "application/json")
-		_, _ = writer.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"Rates stayed on hold while inflation eases slowly."}]}}]}`))
+		writer.Header().Set("Content-Type", "text/event-stream")
+		_, _ = writer.Write([]byte(`data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Rates stayed on hold while inflation eases slowly."}]}}]}`))
 	}))
 	defer server.Close()
 
@@ -156,14 +156,14 @@ func TestExplainArticleSendsPromptAndReturnsText(t *testing.T) {
 		Pairs:        []string{"EUR/USD"},
 		Entities:     []string{"USD US Dollar"},
 		ClusterTitle: "Fed policy outlook",
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("ExplainArticle: %v", err)
 	}
 	if got != "Rates stayed on hold while inflation eases slowly." {
 		t.Errorf("text = %q, want the provider answer", got)
 	}
-	if path != "/v1beta/models/gemini-3.5-flash-lite:generateContent" {
+	if path != "/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent" {
 		t.Errorf("path = %q, want the explanation model endpoint", path)
 	}
 	if received.GenerationConfig.ResponseMimeType != "" || received.GenerationConfig.ResponseSchema != nil {
@@ -190,7 +190,7 @@ func TestExplainEventSendsValuesAndReturnsText(t *testing.T) {
 		if err := json.Unmarshal(body, &received); err != nil {
 			t.Fatalf("decode request body: %v", err)
 		}
-		_, _ = writer.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"Inflation cooled below consensus."}]}}]}`))
+		_, _ = writer.Write([]byte(`data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Inflation cooled below consensus."}]}}]}`))
 	}))
 	defer server.Close()
 
@@ -205,7 +205,7 @@ func TestExplainEventSendsValuesAndReturnsText(t *testing.T) {
 		Consensus:      &consensus,
 		Actual:         &actual,
 		RecentArticles: []string{"Fed holds rates steady"},
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("ExplainEvent: %v", err)
 	}
@@ -229,10 +229,10 @@ func TestExplainWithoutKeyFailsWithoutCallingProvider(t *testing.T) {
 
 	client := newGeminiClient(server.Client(), "", "gemini-3.5-flash-lite")
 	client.baseURL = server.URL
-	if _, err := client.ExplainArticle(context.Background(), ExplainArticleInput{Title: "x"}); !errors.Is(err, ErrMissingKey) {
+	if _, err := client.ExplainArticle(context.Background(), ExplainArticleInput{Title: "x"}, nil); !errors.Is(err, ErrMissingKey) {
 		t.Errorf("ExplainArticle error = %v, want ErrMissingKey", err)
 	}
-	if _, err := client.ExplainEvent(context.Background(), ExplainEventInput{Indicator: "x"}); !errors.Is(err, ErrMissingKey) {
+	if _, err := client.ExplainEvent(context.Background(), ExplainEventInput{Indicator: "x"}, nil); !errors.Is(err, ErrMissingKey) {
 		t.Errorf("ExplainEvent error = %v, want ErrMissingKey", err)
 	}
 	if calls != 0 {
@@ -249,11 +249,26 @@ func TestExplainSurfacesProviderErrors(t *testing.T) {
 
 	client := newGeminiClient(server.Client(), "test-key", "gemini-3.5-flash-lite")
 	client.baseURL = server.URL
-	_, err := client.ExplainArticle(context.Background(), ExplainArticleInput{Title: "x"})
+	_, err := client.ExplainArticle(context.Background(), ExplainArticleInput{Title: "x"}, nil)
 	if err == nil {
 		t.Fatal("ExplainArticle succeeded, want a provider error")
 	}
 	if !strings.Contains(err.Error(), "429") || !strings.Contains(err.Error(), "quota exceeded") {
 		t.Errorf("error = %v, want the status and provider message", err)
+	}
+}
+
+func TestExplanationStreamRequiresCompletion(t *testing.T) {
+	const start = "data: " + `{"candidates":[{"content":{"parts":[{"thought":true,"text":"hidden"},{"text":"Rates"}]}}]}` + "\n\n"
+	const end = "data: " + `{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":" fell."}]}}]}` + "\n\n"
+	var parts []string
+	text, err := readExplanation(strings.NewReader(start+end), func(s string) error { parts = append(parts, s); return nil })
+	if err != nil || text != "Rates fell." || len(parts) != 2 || parts[0] != "Rates" {
+		t.Fatalf("stream: %q %v %v", text, parts, err)
+	}
+	for _, bad := range []string{start, start + "data: {", start + strings.Replace(end, "STOP", "MAX_TOKENS", 1), start + strings.Replace(end, "STOP", "SAFETY", 1)} {
+		if got, err := readExplanation(strings.NewReader(bad), nil); err == nil || got != "" {
+			t.Fatalf("incomplete result: %q, %v", got, err)
+		}
 	}
 }

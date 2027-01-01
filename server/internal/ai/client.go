@@ -58,9 +58,11 @@ type ExplainEventInput struct {
 	RecentArticles []string
 }
 
+type Emit func(string) error
+
 type Explainer interface {
-	ExplainArticle(ctx context.Context, input ExplainArticleInput) (string, error)
-	ExplainEvent(ctx context.Context, input ExplainEventInput) (string, error)
+	ExplainArticle(ctx context.Context, input ExplainArticleInput, emit Emit) (string, error)
+	ExplainEvent(ctx context.Context, input ExplainEventInput, emit Emit) (string, error)
 }
 
 func NewClient(httpClient *http.Client, apiKey, model string) Enricher {

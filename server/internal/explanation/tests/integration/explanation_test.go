@@ -19,14 +19,13 @@ import (
 	entitymodels "github.com/Rahmannugar/macro-terminal/server/internal/entities/models"
 	entityrepositories "github.com/Rahmannugar/macro-terminal/server/internal/entities/repositories"
 	"github.com/Rahmannugar/macro-terminal/server/internal/explanation"
-	"github.com/Rahmannugar/macro-terminal/server/internal/infra/cache"
+	"github.com/Rahmannugar/macro-terminal/server/internal/explanation/repositories"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/database/testdb"
 	sourcemodels "github.com/Rahmannugar/macro-terminal/server/internal/sources/models"
 	sourcerepositories "github.com/Rahmannugar/macro-terminal/server/internal/sources/repositories"
-	"github.com/alicebob/miniredis/v2"
+
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/redis/go-redis/v9"
 )
 
 type recordingExplainer struct {
@@ -36,13 +35,13 @@ type recordingExplainer struct {
 	event        ai.ExplainEventInput
 }
 
-func (recorder *recordingExplainer) ExplainArticle(_ context.Context, input ai.ExplainArticleInput) (string, error) {
+func (recorder *recordingExplainer) ExplainArticle(_ context.Context, input ai.ExplainArticleInput, emit ai.Emit) (string, error) {
 	recorder.articleCalls++
 	recorder.article = input
 	return "generated article explanation", nil
 }
 
-func (recorder *recordingExplainer) ExplainEvent(_ context.Context, input ai.ExplainEventInput) (string, error) {
+func (recorder *recordingExplainer) ExplainEvent(_ context.Context, input ai.ExplainEventInput, emit ai.Emit) (string, error) {
 	recorder.eventCalls++
 	recorder.event = input
 	return "generated event explanation", nil
@@ -85,10 +84,10 @@ func TestExplainArticleReadsContextFromPostgreSQL(t *testing.T) {
 	}
 
 	if _, err := fixture.service.ExplainArticle(t.Context(), fixture.articleOneID); err != nil {
-		t.Fatalf("cached ExplainArticle: %v", err)
+		t.Fatalf("persisted ExplainArticle: %v", err)
 	}
 	if fixture.explainer.articleCalls != 1 {
-		t.Fatalf("explainer calls = %d, want the answer served from Redis", fixture.explainer.articleCalls)
+		t.Fatalf("explainer calls = %d, want the answer served from PostgreSQL", fixture.explainer.articleCalls)
 	}
 }
 
@@ -104,6 +103,9 @@ func TestExplainCalendarEventReadsContextFromPostgreSQL(t *testing.T) {
 		t.Fatalf("text = %q, want the generated answer", response.Explanation.Text)
 	}
 
+	if _, err := fixture.service.ExplainEvent(t.Context(), fixture.eventID); err != nil || fixture.explainer.eventCalls != 1 {
+		t.Fatalf("reuse event explanation: %v", err)
+	}
 	input := fixture.explainer.event
 	if input.Indicator != "Consumer Price Index" || input.IndicatorType != "inflation" {
 		t.Errorf("indicator = %q (%q), want the joined row", input.Indicator, input.IndicatorType)
@@ -126,6 +128,17 @@ func TestExplainCalendarEventReadsContextFromPostgreSQL(t *testing.T) {
 		input.RecentArticles[1] != wantRecent[1] {
 		t.Errorf("recent articles = %v, want the newest-first shared-entity coverage", input.RecentArticles)
 	}
+	if _, err := pool.Exec(t.Context(), "UPDATE calendar_events SET actual=4.2 WHERE id=$1", fixture.eventID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.service.ExplainEvent(t.Context(), fixture.eventID); err != nil || fixture.explainer.eventCalls != 2 {
+		t.Fatalf("regenerate after release revision: %v", err)
+	}
+	var count int
+	if err := pool.QueryRow(t.Context(), "SELECT count(*) FROM calendar_event_explanations WHERE calendar_event_id=$1", fixture.eventID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("stored explanations: %d %v", count, err)
+	}
+
 }
 
 type explanationFixture struct {
@@ -233,12 +246,6 @@ func seedContext(t *testing.T, pool *pgxpool.Pool) *explanationFixture {
 	}
 	eventID := singleEventID(t, pool)
 
-	cacheServer, err := miniredis.Run()
-	if err != nil {
-		t.Fatalf("start miniredis: %v", err)
-	}
-	t.Cleanup(cacheServer.Close)
-
 	explainer := &recordingExplainer{}
 	service := explanation.NewService(
 		articleRepository,
@@ -248,7 +255,7 @@ func seedContext(t *testing.T, pool *pgxpool.Pool) *explanationFixture {
 		clusterRepository,
 		clustering.NewService(clusterRepository, nil, articleRepository),
 		explainer,
-		cache.NewJSONStoreWithTTL(redis.NewClient(&redis.Options{Addr: cacheServer.Addr()}), explanation.CacheTTL),
+		repositories.New(pool),
 	)
 	return &explanationFixture{
 		service:      service,

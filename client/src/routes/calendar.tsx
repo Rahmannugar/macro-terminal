@@ -252,7 +252,7 @@ export function CalendarRoute() {
         <>
           <ul className="mt-4 flex flex-col gap-3">
             {rows.map((event) => {
-              const explained = explain.isSuccess && explain.variables === event.id;
+              const explained = Boolean(explain.data) && explain.variables === event.id;
               return (
                 <li key={event.id} className="rounded-xl border border-border bg-card p-4">
                   <div className="flex flex-wrap items-start justify-between gap-3">
@@ -314,7 +314,10 @@ export function CalendarRoute() {
                       <p className="text-xs font-semibold uppercase tracking-wide text-primary">
                         Explanation
                       </p>
-                      <p className="mt-2 whitespace-pre-line text-sm leading-7">
+                      <p
+                        aria-busy={explain.isPending}
+                        className="mt-2 whitespace-pre-line text-sm leading-7"
+                      >
                         {explain.data}
                       </p>
                     </div>

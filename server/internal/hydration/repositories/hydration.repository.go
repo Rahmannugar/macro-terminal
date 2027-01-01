@@ -173,7 +173,7 @@ func (repository *Repository) CommitContent(ctx context.Context, work models.Cla
 	}
 	telemetry.JobResult(ctx, "hydration", status, work.ID)
 	if stored > 0 {
-		_ = repository.store.Delete(ctx, cache.ArticleKey(work.ArticleID), cache.ExplainArticleKey(work.ArticleID))
+		_ = repository.store.Delete(ctx, cache.ArticleKey(work.ArticleID))
 	}
 	return stored, nil
 }

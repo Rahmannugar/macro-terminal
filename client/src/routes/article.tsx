@@ -68,7 +68,7 @@ export function ArticleRoute() {
 
   const data = article.data;
   const paragraphs = toParagraphs(data.content);
-  const explained = explain.isSuccess && explain.variables === id;
+  const explained = Boolean(explain.data) && explain.variables === id;
 
   return (
     <div>
@@ -126,12 +126,12 @@ export function ArticleRoute() {
           <div>
             <p className="text-sm font-semibold">Explain this article</p>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              A one-shot AI breakdown of the story and its market context.
+              See what happened and why it matters for markets.
             </p>
           </div>
           <Button
             variant="secondary"
-            pending={explain.isPending}
+            pending={explain.isPending && explain.variables === id}
             onClick={() => explain.mutate(id)}
           >
             Explain
@@ -142,10 +142,15 @@ export function ArticleRoute() {
             <p className="text-xs font-semibold uppercase tracking-wide text-primary">
               AI explanation
             </p>
-            <p className="mt-2 whitespace-pre-line text-sm leading-7">{explain.data}</p>
+            <p
+              aria-busy={explain.isPending}
+              className="mt-2 whitespace-pre-line text-sm leading-7"
+            >
+              {explain.data}
+            </p>
           </div>
         ) : null}
-        {explain.isError ? (
+        {explain.isError && explain.variables === id ? (
           <p className="mt-3 text-sm text-red-600">{adminErrorMessage(explain.error)}</p>
         ) : null}
       </div>

@@ -22,6 +22,7 @@ import (
 	entityservices "github.com/Rahmannugar/macro-terminal/server/internal/entities/services"
 	"github.com/Rahmannugar/macro-terminal/server/internal/events"
 	"github.com/Rahmannugar/macro-terminal/server/internal/explanation"
+	explanationrepo "github.com/Rahmannugar/macro-terminal/server/internal/explanation/repositories"
 	"github.com/Rahmannugar/macro-terminal/server/internal/health"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/cache"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/circuitbreaker"
@@ -140,7 +141,7 @@ func newRouter(
 		clusterRepository,
 		relatedService,
 		ai.NewExplainer(ai.WithBackupKey(ai.WithProviderCircuit(telemetry.NewHTTPClient(aiHTTPTimeout), dependencyCircuits), cfg.AI.APIKey, cfg.AI.BackupAPIKey), cfg.AI.APIKey, cfg.AI.ExplanationModel),
-		cache.NewJSONStoreWithTTL(redisClient, explanation.CacheTTL),
+		explanationrepo.New(database),
 	))
 	return router, nil
 }

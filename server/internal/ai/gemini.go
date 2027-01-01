@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -88,72 +89,133 @@ func (client *geminiClient) BatchEnrich(ctx context.Context, input BatchEnrichIn
 	return batch.Results, nil
 }
 
-func (client *geminiClient) ExplainArticle(ctx context.Context, input ExplainArticleInput) (string, error) {
-	return client.explain(ctx, articlePrompt(input))
+func (client *geminiClient) ExplainArticle(ctx context.Context, input ExplainArticleInput, emit Emit) (string, error) {
+	return client.explain(ctx, articlePrompt(input), emit)
 }
 
-func (client *geminiClient) ExplainEvent(ctx context.Context, input ExplainEventInput) (string, error) {
-	return client.explain(ctx, eventPrompt(input))
+func (client *geminiClient) ExplainEvent(ctx context.Context, input ExplainEventInput, emit Emit) (string, error) {
+	return client.explain(ctx, eventPrompt(input), emit)
 }
 
-func (client *geminiClient) explain(ctx context.Context, prompt string) (string, error) {
+func (client *geminiClient) explain(ctx context.Context, prompt string, emit Emit) (string, error) {
 	if client.apiKey == "" {
 		return "", ErrMissingKey
 	}
 	if client.model == "" {
 		return "", errors.New("explanation model is not configured")
 	}
-	decoded, err := client.generate(ctx, generateRequest{
+	ctx, cancel := context.WithTimeout(ctx, explainTimeout)
+	defer cancel()
+	body, err := client.open(ctx, generateRequest{
 		Contents:         []content{{Parts: []part{{Text: prompt}}}},
 		GenerationConfig: generationConfig{MaxOutputTokens: explainMaxOutputTokens},
-	}, explainTimeout)
+	}, "streamGenerateContent?alt=sse")
 	if err != nil {
 		return "", err
 	}
-	text := decoded.firstText()
-	if text == "" {
-		return "", errors.New("provider response carried no text part")
-	}
-	return text, nil
+	defer func() { _ = body.Close() }()
+	return readExplanation(body, emit)
 }
 
-func (client *geminiClient) generate(ctx context.Context, requestBody generateRequest, timeout time.Duration) (generateResponse, error) {
+func readExplanation(body io.Reader, emit Emit) (string, error) {
+	const maxBytes = 1 << 20
+	limited := &io.LimitedReader{R: body, N: maxBytes + 1}
+	scanner := bufio.NewScanner(limited)
+	scanner.Buffer(nil, maxBytes)
+	var answer strings.Builder
+	finished := false
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		data, ok := strings.CutPrefix(line, "data:")
+		if !ok {
+			continue
+		}
+		var chunk generateResponse
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil || len(chunk.Candidates) != 1 || finished {
+			return "", errors.New("unexpected explanation stream response")
+		}
+		candidate := chunk.Candidates[0]
+		if candidate.FinishReason != "" {
+			if candidate.FinishReason != "STOP" {
+				return "", errors.New("provider did not complete explanation")
+			}
+			finished = true
+		}
+		for _, part := range candidate.Content.Parts {
+			if part.Thought || part.Text == "" {
+				continue
+			}
+			answer.WriteString(part.Text)
+			if emit != nil {
+				if err := emit(part.Text); err != nil {
+					return "", err
+				}
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", err
+	}
+	if !finished || limited.N == 0 || strings.TrimSpace(answer.String()) == "" {
+		return "", errors.New("incomplete explanation stream")
+	}
+	return answer.String(), nil
+}
+
+func (client *geminiClient) open(ctx context.Context, requestBody generateRequest, operation string) (io.ReadCloser, error) {
 	encoded, err := json.Marshal(requestBody)
 	if err != nil {
-		return generateResponse{}, fmt.Errorf("encode provider request: %w", err)
+		return nil, fmt.Errorf("encode provider request: %w", err)
 	}
 
-	endpoint := fmt.Sprintf("%s/v1beta/models/%s:generateContent", client.baseURL, client.model)
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	endpoint := fmt.Sprintf("%s/v1beta/models/%s:%s", client.baseURL, client.model, operation)
+
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
 	if err != nil {
-		return generateResponse{}, fmt.Errorf("build provider request: %w", err)
+		return nil, fmt.Errorf("build provider request: %w", err)
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("x-goog-api-key", client.apiKey)
 
 	response, err := client.httpClient.Do(request)
 	if err != nil {
-		return generateResponse{}, fmt.Errorf("call AI provider: %w", err)
+		return nil, fmt.Errorf("call AI provider: %w", err)
+	}
+	if response.StatusCode == http.StatusOK {
+		return response.Body, nil
 	}
 	defer func() { _ = response.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if err != nil {
-		return generateResponse{}, fmt.Errorf("read provider response: %w", err)
-	}
-	if response.StatusCode != http.StatusOK {
-		if response.StatusCode == 429 {
-			failure := quotaFailure(429, errorMessage(body), time.Now())
-			if deferred, ok := ProviderDeferral(failure); ok {
-				deferred.Delay = max(deferred.Delay, providerRetryAfter(response.Header.Get("Retry-After"), body))
-			}
-			return generateResponse{}, failure
-		}
-		return generateResponse{}, fmt.Errorf("provider returned %d: %s", response.StatusCode, errorMessage(body))
+		return nil, fmt.Errorf("read provider response: %w", err)
 	}
 
+	if response.StatusCode == 429 {
+		failure := quotaFailure(429, errorMessage(body), time.Now())
+		if deferred, ok := ProviderDeferral(failure); ok {
+			deferred.Delay = max(deferred.Delay, providerRetryAfter(response.Header.Get("Retry-After"), body))
+		}
+		return nil, failure
+	}
+	return nil, fmt.Errorf("provider returned %d: %s", response.StatusCode, errorMessage(body))
+}
+
+func (client *geminiClient) generate(ctx context.Context, requestBody generateRequest, timeout time.Duration) (generateResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	reader, err := client.open(ctx, requestBody, "generateContent")
+	if err != nil {
+		return generateResponse{}, err
+	}
+	defer func() { _ = reader.Close() }()
+	body, err := io.ReadAll(io.LimitReader(reader, 1<<20))
+	if err != nil {
+		return generateResponse{}, fmt.Errorf("read provider response: %w", err)
+	}
 	var decoded generateResponse
 	if err := json.Unmarshal(body, &decoded); err != nil {
 		return generateResponse{}, fmt.Errorf("decode provider response: %w", err)
@@ -245,7 +307,8 @@ type content struct {
 }
 
 type part struct {
-	Text string `json:"text"`
+	Thought bool   `json:"thought,omitempty"`
+	Text    string `json:"text"`
 }
 
 type generationConfig struct {
@@ -263,7 +326,8 @@ type schema struct {
 
 type generateResponse struct {
 	Candidates []struct {
-		Content struct {
+		FinishReason string `json:"finishReason"`
+		Content      struct {
 			Parts []part `json:"parts"`
 		} `json:"content"`
 	} `json:"candidates"`

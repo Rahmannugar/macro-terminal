@@ -23,6 +23,7 @@ export async function apiRequest(
   path: string,
   init: RequestInit = {},
   timeoutMs = requestTimeout,
+  read?: (response: Response) => Promise<unknown>,
 ): Promise<unknown> {
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
@@ -30,7 +31,9 @@ export async function apiRequest(
     const response = await fetch(apiURL(path), {
       ...init,
       credentials: "include",
-      signal: controller.signal,
+      signal: init.signal
+        ? AbortSignal.any([controller.signal, init.signal])
+        : controller.signal,
       headers: {
         ...(init.body ? { "Content-Type": "application/json" } : {}),
         ...init.headers,
@@ -41,6 +44,7 @@ export async function apiRequest(
       throw new APIError(response.status, detail?.code, detail?.message);
     }
     if (response.status === 204) return null;
+    if (read) return await read(response);
     const payload = await response.text();
     return payload ? (JSON.parse(payload) as unknown) : null;
   } catch (error) {

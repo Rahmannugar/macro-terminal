@@ -2,11 +2,12 @@ package explanation
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"time"
+	"strings"
 
 	"github.com/Rahmannugar/macro-terminal/server/internal/ai"
 	articlemodels "github.com/Rahmannugar/macro-terminal/server/internal/articles/models"
@@ -14,13 +15,10 @@ import (
 	clusteringmodels "github.com/Rahmannugar/macro-terminal/server/internal/clustering/models"
 	enrichmentmodels "github.com/Rahmannugar/macro-terminal/server/internal/enrichment/models"
 	entitymodels "github.com/Rahmannugar/macro-terminal/server/internal/entities/models"
-	"github.com/Rahmannugar/macro-terminal/server/internal/infra/cache"
+	"github.com/Rahmannugar/macro-terminal/server/internal/explanation/repositories"
 	"github.com/google/uuid"
+	"golang.org/x/sync/singleflight"
 )
-
-// CacheTTL bounds how long a generated explanation may be reused before
-// it is regenerated from current context.
-const CacheTTL = 10 * time.Minute
 
 const (
 	relatedContextLimit = 5
@@ -60,9 +58,9 @@ type RelatedReader interface {
 	Related(ctx context.Context, articleID uuid.UUID, limit int) ([]articlemodels.StoredArticle, error)
 }
 
-type Explainer interface {
-	ExplainArticle(ctx context.Context, input ai.ExplainArticleInput) (string, error)
-	ExplainEvent(ctx context.Context, input ai.ExplainEventInput) (string, error)
+type Store interface {
+	Load(context.Context, repositories.Source) (string, error)
+	Save(context.Context, repositories.Source, string) error
 }
 
 type Service struct {
@@ -72,8 +70,9 @@ type Service struct {
 	events     EventReader
 	clusters   ClusterReader
 	related    RelatedReader
-	explainer  Explainer
-	store      *cache.JSONStore
+	explainer  ai.Explainer
+	pending    singleflight.Group
+	store      Store
 }
 
 func NewService(
@@ -83,8 +82,8 @@ func NewService(
 	events EventReader,
 	clusters ClusterReader,
 	related RelatedReader,
-	explainer Explainer,
-	store *cache.JSONStore,
+	explainer ai.Explainer,
+	store Store,
 ) *Service {
 	return &Service{
 		articles:   articles,
@@ -99,11 +98,10 @@ func NewService(
 }
 
 func (service *Service) ExplainArticle(ctx context.Context, id uuid.UUID) (explanationResponse, error) {
-	key := cache.ExplainArticleKey(id)
-	if response, ok := service.cachedResponse(ctx, key); ok {
-		return response, nil
-	}
+	return service.explainArticle(ctx, id, nil)
+}
 
+func (service *Service) explainArticle(ctx context.Context, id uuid.UUID, emit ai.Emit) (explanationResponse, error) {
 	found, err := service.articles.GetArticlesByIDs(ctx, []uuid.UUID{id})
 	if err != nil {
 		return explanationResponse{}, fmt.Errorf("load article: %w", err)
@@ -113,60 +111,61 @@ func (service *Service) ExplainArticle(ctx context.Context, id uuid.UUID) (expla
 	}
 	article := found[0]
 
-	entityIDs, entityNames, err := service.articleEntities(ctx, id)
-	if err != nil {
-		return explanationResponse{}, err
-	}
-	pairs, err := service.pairSymbols(ctx, entityIDs)
-	if err != nil {
-		return explanationResponse{}, err
-	}
-	terms, err := service.graph.KnowledgeTermsForEntities(ctx, entityIDs)
-	if err != nil {
-		return explanationResponse{}, fmt.Errorf("load knowledge terms: %w", err)
-	}
+	return service.answer(ctx, id, false, article, func() (string, error) {
+		entityIDs, entityNames, err := service.articleEntities(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		pairs, err := service.pairSymbols(ctx, entityIDs)
+		if err != nil {
+			return "", err
+		}
+		terms, err := service.graph.KnowledgeTermsForEntities(ctx, entityIDs)
+		if err != nil {
+			return "", fmt.Errorf("load knowledge terms: %w", err)
+		}
 
-	structured, err := service.storedEnrichment(ctx, id)
-	if err != nil {
-		return explanationResponse{}, err
-	}
+		structured, err := service.storedEnrichment(ctx, id)
+		if err != nil {
+			return "", err
+		}
 
-	cluster, _, err := service.clusters.StoryClusterForArticle(ctx, id)
-	if err != nil {
-		return explanationResponse{}, fmt.Errorf("load story cluster: %w", err)
-	}
+		cluster, _, err := service.clusters.StoryClusterForArticle(ctx, id)
+		if err != nil {
+			return "", fmt.Errorf("load story cluster: %w", err)
+		}
 
-	related, err := service.related.Related(ctx, id, relatedContextLimit)
-	if err != nil {
-		slog.Default().WarnContext(ctx, "related articles unavailable for explanation", "error", err)
-		related = nil
-	}
+		related, err := service.related.Related(ctx, id, relatedContextLimit)
+		if err != nil {
+			slog.Default().WarnContext(ctx, "related articles unavailable for explanation", "error", err)
+			related = nil
+		}
 
-	text, err := service.explainer.ExplainArticle(ctx, ai.ExplainArticleInput{
-		Title:          article.Title,
-		Content:        article.Content,
-		URL:            article.URL,
-		SourceName:     article.SourceName,
-		PublishedAt:    article.PublishedAt,
-		Enrichment:     structured,
-		Entities:       entityNames,
-		Pairs:          pairs,
-		ClusterTitle:   cluster.Title,
-		RelatedTitles:  articleTitles(related),
-		KnowledgeTerms: termLabels(terms),
+		text, err := service.explainer.ExplainArticle(ctx, ai.ExplainArticleInput{
+			Title:          article.Title,
+			Content:        article.Content,
+			URL:            article.URL,
+			SourceName:     article.SourceName,
+			PublishedAt:    article.PublishedAt,
+			Enrichment:     structured,
+			Entities:       entityNames,
+			Pairs:          pairs,
+			ClusterTitle:   cluster.Title,
+			RelatedTitles:  articleTitles(related),
+			KnowledgeTerms: termLabels(terms),
+		}, emit)
+		if err != nil {
+			return "", fmt.Errorf("%w: explain article: %w", ErrUnavailable, err)
+		}
+		return text, nil
 	})
-	if err != nil {
-		return explanationResponse{}, fmt.Errorf("%w: explain article: %w", ErrUnavailable, err)
-	}
-	return service.cacheResponse(ctx, key, text), nil
 }
 
 func (service *Service) ExplainEvent(ctx context.Context, id uuid.UUID) (explanationResponse, error) {
-	key := cache.ExplainCalendarEventKey(id)
-	if response, ok := service.cachedResponse(ctx, key); ok {
-		return response, nil
-	}
+	return service.explainEvent(ctx, id, nil)
+}
 
+func (service *Service) explainEvent(ctx context.Context, id uuid.UUID, emit ai.Emit) (explanationResponse, error) {
 	event, ok, err := service.events.CalendarEvent(ctx, id)
 	if err != nil {
 		return explanationResponse{}, fmt.Errorf("load calendar event: %w", err)
@@ -175,35 +174,37 @@ func (service *Service) ExplainEvent(ctx context.Context, id uuid.UUID) (explana
 		return explanationResponse{}, ErrNotFound
 	}
 
-	entityIDs, entityNames, err := service.eventEntities(ctx, id)
-	if err != nil {
-		return explanationResponse{}, err
-	}
-	pairs, err := service.pairSymbols(ctx, entityIDs)
-	if err != nil {
-		return explanationResponse{}, err
-	}
-	recent, err := service.articles.RecentArticlesByEntities(ctx, entityIDs, recentContextLimit)
-	if err != nil {
-		return explanationResponse{}, fmt.Errorf("load recent articles: %w", err)
-	}
+	return service.answer(ctx, id, true, event, func() (string, error) {
+		entityIDs, entityNames, err := service.eventEntities(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		pairs, err := service.pairSymbols(ctx, entityIDs)
+		if err != nil {
+			return "", err
+		}
+		recent, err := service.articles.RecentArticlesByEntities(ctx, entityIDs, recentContextLimit)
+		if err != nil {
+			return "", fmt.Errorf("load recent articles: %w", err)
+		}
 
-	text, err := service.explainer.ExplainEvent(ctx, ai.ExplainEventInput{
-		Indicator:      event.Name,
-		IndicatorType:  event.IndicatorType,
-		ScheduledAt:    event.ScheduledAt,
-		ReleasedAt:     event.ReleasedAt,
-		Previous:       event.Previous,
-		Consensus:      event.Consensus,
-		Actual:         event.Actual,
-		Entities:       entityNames,
-		Pairs:          pairs,
-		RecentArticles: articleTitles(recent),
+		text, err := service.explainer.ExplainEvent(ctx, ai.ExplainEventInput{
+			Indicator:      event.Name,
+			IndicatorType:  event.IndicatorType,
+			ScheduledAt:    event.ScheduledAt,
+			ReleasedAt:     event.ReleasedAt,
+			Previous:       event.Previous,
+			Consensus:      event.Consensus,
+			Actual:         event.Actual,
+			Entities:       entityNames,
+			Pairs:          pairs,
+			RecentArticles: articleTitles(recent),
+		}, emit)
+		if err != nil {
+			return "", fmt.Errorf("%w: explain event: %w", ErrUnavailable, err)
+		}
+		return text, nil
 	})
-	if err != nil {
-		return explanationResponse{}, fmt.Errorf("%w: explain event: %w", ErrUnavailable, err)
-	}
-	return service.cacheResponse(ctx, key, text), nil
 }
 
 func (service *Service) articleEntities(ctx context.Context, id uuid.UUID) ([]uuid.UUID, []string, error) {
@@ -268,28 +269,37 @@ func (service *Service) storedEnrichment(ctx context.Context, id uuid.UUID) (ai.
 	return structured, nil
 }
 
-// cachedResponse treats every miss — absent, corrupt, or an unreachable
-// Redis — the same way: regenerate.
-func (service *Service) cachedResponse(ctx context.Context, key string) (explanationResponse, bool) {
-	cached, err := service.store.GetMany(ctx, []string{key})
+// Reuse an answer until the underlying article or release changes. Rolling
+// news and related coverage provide context only when generating the answer.
+func (service *Service) answer(ctx context.Context, id uuid.UUID, calendar bool, source any, generate func() (string, error)) (explanationResponse, error) {
+	raw, err := json.Marshal(source)
 	if err != nil {
-		return explanationResponse{}, false
+		return explanationResponse{}, err
 	}
-	raw, ok := cached[key]
-	if !ok {
-		return explanationResponse{}, false
+	key := repositories.Source{ID: id, Calendar: calendar, Hash: sha256.Sum256(raw)}
+	value, err, _ := service.pending.Do(fmt.Sprintf("%t:%s:%x", calendar, id, key.Hash), func() (any, error) {
+		text, err := service.store.Load(ctx, key)
+		if err != nil {
+			return nil, fmt.Errorf("read explanation: %w", err)
+		}
+		if text == "" {
+			text, err = generate()
+			if err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(text) == "" {
+				return nil, ErrUnavailable
+			}
+			if err := service.store.Save(ctx, key, text); err != nil {
+				return nil, fmt.Errorf("persist explanation: %w", err)
+			}
+		}
+		return explanationResponse{Explanation: explanationJSON{Text: text}}, nil
+	})
+	if err != nil {
+		return explanationResponse{}, err
 	}
-	var response explanationResponse
-	if err := json.Unmarshal(raw, &response); err != nil || response.Explanation.Text == "" {
-		return explanationResponse{}, false
-	}
-	return response, true
-}
-
-func (service *Service) cacheResponse(ctx context.Context, key, text string) explanationResponse {
-	response := explanationResponse{Explanation: explanationJSON{Text: text}}
-	_ = service.store.Set(ctx, key, response)
-	return response
+	return value.(explanationResponse), nil
 }
 
 func articleTitles(articles []articlemodels.StoredArticle) []string {

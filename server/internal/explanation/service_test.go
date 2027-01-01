@@ -13,10 +13,9 @@ import (
 	clusteringmodels "github.com/Rahmannugar/macro-terminal/server/internal/clustering/models"
 	enrichmentmodels "github.com/Rahmannugar/macro-terminal/server/internal/enrichment/models"
 	entitymodels "github.com/Rahmannugar/macro-terminal/server/internal/entities/models"
-	"github.com/Rahmannugar/macro-terminal/server/internal/infra/cache"
-	"github.com/alicebob/miniredis/v2"
+	"github.com/Rahmannugar/macro-terminal/server/internal/explanation/repositories"
+
 	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
 )
 
 type fakeArticles struct {
@@ -113,7 +112,7 @@ type fakeExplainer struct {
 	err          error
 }
 
-func (fakes *fakeExplainer) ExplainArticle(_ context.Context, input ai.ExplainArticleInput) (string, error) {
+func (fakes *fakeExplainer) ExplainArticle(_ context.Context, input ai.ExplainArticleInput, emit ai.Emit) (string, error) {
 	fakes.articleCalls++
 	fakes.article = input
 	if fakes.err != nil {
@@ -122,7 +121,7 @@ func (fakes *fakeExplainer) ExplainArticle(_ context.Context, input ai.ExplainAr
 	return "article explanation", nil
 }
 
-func (fakes *fakeExplainer) ExplainEvent(_ context.Context, input ai.ExplainEventInput) (string, error) {
+func (fakes *fakeExplainer) ExplainEvent(_ context.Context, input ai.ExplainEventInput, emit ai.Emit) (string, error) {
 	fakes.eventCalls++
 	fakes.event = input
 	if fakes.err != nil {
@@ -210,7 +209,7 @@ func newFixture(t *testing.T) *fixture {
 			{ID: relatedID, SourceName: "Bloomberg", Title: "Treasury yields slip after Fed"},
 		}},
 		explainer,
-		nil,
+		memoryStore{},
 	)
 	return &fixture{service: service, explainer: explainer, articleID: articleID, eventID: eventID}
 }
@@ -343,65 +342,32 @@ func TestExplainEventReportsMissingEvent(t *testing.T) {
 	}
 }
 
-func TestExplainArticleServesCachedAnswerAndRegeneratesAfterExpiry(t *testing.T) {
-	fixture := newFixture(t)
-	server, err := miniredis.Run()
-	if err != nil {
-		t.Fatalf("start miniredis: %v", err)
-	}
-	t.Cleanup(server.Close)
-	store := cache.NewJSONStoreWithTTL(redis.NewClient(&redis.Options{Addr: server.Addr()}), CacheTTL)
-	fixture.service.store = store
+type memoryStore map[repositories.Source]string
 
-	first, err := fixture.service.ExplainArticle(t.Context(), fixture.articleID)
-	if err != nil {
-		t.Fatalf("first ExplainArticle: %v", err)
-	}
-	second, err := fixture.service.ExplainArticle(t.Context(), fixture.articleID)
-	if err != nil {
-		t.Fatalf("cached ExplainArticle: %v", err)
-	}
-	if first != second {
-		t.Fatalf("cached response = %+v, want the stored answer %+v", second, first)
-	}
-	if fixture.explainer.articleCalls != 1 {
-		t.Fatalf("explainer calls = %d, want 1 while the answer is cached", fixture.explainer.articleCalls)
-	}
-
-	server.FastForward(CacheTTL + time.Second)
-	if _, err := fixture.service.ExplainArticle(t.Context(), fixture.articleID); err != nil {
-		t.Fatalf("regenerated ExplainArticle: %v", err)
-	}
-	if fixture.explainer.articleCalls != 2 {
-		t.Fatalf("explainer calls = %d, want 2 after the cache expired", fixture.explainer.articleCalls)
-	}
+func (m memoryStore) Load(_ context.Context, k repositories.Source) (string, error) { return m[k], nil }
+func (m memoryStore) Save(_ context.Context, k repositories.Source, text string) error {
+	m[k] = text
+	return nil
 }
 
-func TestExplainEventIsCachedSeparatelyFromArticles(t *testing.T) {
-	fixture := newFixture(t)
-	server, err := miniredis.Run()
-	if err != nil {
-		t.Fatalf("start miniredis: %v", err)
+func TestExplanationFollowsSourceChanges(t *testing.T) {
+	f := newFixture(t)
+	for range 2 {
+		if _, err := f.service.ExplainArticle(t.Context(), f.articleID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.service.ExplainEvent(t.Context(), f.eventID); err != nil {
+			t.Fatal(err)
+		}
 	}
-	t.Cleanup(server.Close)
-	fixture.service.store = cache.NewJSONStoreWithTTL(
-		redis.NewClient(&redis.Options{Addr: server.Addr()}),
-		CacheTTL,
-	)
-
-	if _, err := fixture.service.ExplainArticle(t.Context(), fixture.articleID); err != nil {
-		t.Fatalf("ExplainArticle: %v", err)
+	if f.explainer.articleCalls != 1 || f.explainer.eventCalls != 1 {
+		t.Fatal("unchanged sources regenerated")
 	}
-	if _, err := fixture.service.ExplainEvent(t.Context(), fixture.eventID); err != nil {
-		t.Fatalf("ExplainEvent: %v", err)
-	}
-	if fixture.explainer.articleCalls != 1 || fixture.explainer.eventCalls != 1 {
-		t.Fatalf("calls = article %d event %d, want one each before caching", fixture.explainer.articleCalls, fixture.explainer.eventCalls)
-	}
-	if _, err := fixture.service.ExplainEvent(t.Context(), fixture.eventID); err != nil {
-		t.Fatalf("cached ExplainEvent: %v", err)
-	}
-	if fixture.explainer.eventCalls != 1 {
-		t.Fatalf("event calls = %d, want the event answer served from cache", fixture.explainer.eventCalls)
+	articles := f.service.articles.(*fakeArticles).articles
+	article := articles[f.articleID]
+	article.Content += " corrected"
+	articles[f.articleID] = article
+	if _, err := f.service.ExplainArticle(t.Context(), f.articleID); err != nil || f.explainer.articleCalls != 2 {
+		t.Fatalf("changed article: %v", err)
 	}
 }

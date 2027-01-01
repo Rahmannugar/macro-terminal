@@ -3548,7 +3548,7 @@
         },
         "/api/v1/articles/{id}/explain": {
             "post": {
-                "description": "Generates a one-shot contextual explanation of the article from its enrichment, graph entities, affected asset pairs, story cluster, related coverage, and knowledge terms. The generated answer is cached briefly and regenerated after it expires.",
+                "description": "Generates a contextual explanation of the article from its enrichment, graph entities, affected asset pairs, story cluster, related coverage, and knowledge terms. Completed answers persist until the source changes. Accept application/x-ndjson for incremental delta lines followed by a done line with the saved text. An error line or early disconnect means the response is incomplete.",
                 "parameters": [
                     {
                         "description": "Article id (UUID).",
@@ -4028,7 +4028,7 @@
         },
         "/api/v1/calendar-events/{id}/explain": {
             "post": {
-                "description": "Generates a one-shot contextual explanation of the calendar event from its indicator, values, linked entities, affected asset pairs, and recent related coverage. The generated answer is cached briefly and regenerated after it expires.",
+                "description": "Generates a contextual explanation of the calendar event from its indicator, values, linked entities, affected asset pairs, and recent related coverage. Completed answers persist until the source changes. Accept application/x-ndjson for incremental delta lines followed by a done line with the saved text. An error line or early disconnect means the response is incomplete.",
                 "parameters": [
                     {
                         "description": "Calendar event id (UUID).",

@@ -1,5 +1,7 @@
 import { type UseQueryResult, useMutation, useQuery } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
 import { APIError, apiRequest } from "./api";
+import { readExplanation } from "./explanation-stream";
 
 export const explanationTimeoutMs = 35_000;
 
@@ -111,28 +113,41 @@ export type CalendarEvent = {
   source: { id: string; name: string };
 };
 
-export function useExplainArticle() {
-  return useMutation({
+function useExplanation(resource: "articles" | "calendar-events") {
+  const active = useRef<AbortController | null>(null);
+  const [preview, setPreview] = useState<{ id: string; text: string } | null>(null);
+  useEffect(() => () => active.current?.abort(), []);
+  const request = useMutation({
     mutationFn: async (id: string) => {
+      active.current?.abort();
+      const controller = new AbortController();
+      active.current = controller;
+      setPreview(null);
       const payload = await apiRequest(
-        `/api/v1/articles/${id}/explain`,
-        { method: "POST" },
+        `/api/v1/${resource}/${id}/explain`,
+        {
+          method: "POST",
+          headers: { Accept: "application/x-ndjson" },
+          signal: controller.signal,
+        },
         explanationTimeoutMs,
+        (response) =>
+          readExplanation(response, (text) => {
+            if (!controller.signal.aborted) setPreview({ id, text });
+          }),
       );
       return explanationText(payload);
     },
   });
+  const data =
+    request.isPending && preview?.id === request.variables ? preview?.text : request.data;
+  return { ...request, data };
+}
+
+export function useExplainArticle() {
+  return useExplanation("articles");
 }
 
 export function useExplainEvent() {
-  return useMutation({
-    mutationFn: async (id: string) => {
-      const payload = await apiRequest(
-        `/api/v1/calendar-events/${id}/explain`,
-        { method: "POST" },
-        explanationTimeoutMs,
-      );
-      return explanationText(payload);
-    },
-  });
+  return useExplanation("calendar-events");
 }

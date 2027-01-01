@@ -1,10 +1,13 @@
 package explanation
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 
+	"github.com/Rahmannugar/macro-terminal/server/internal/ai"
 	"github.com/Rahmannugar/macro-terminal/server/internal/openapi"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -24,7 +27,7 @@ type explanationResponse struct {
 }
 
 // @Summary Explain one article with AI.
-// @Description Generates a one-shot contextual explanation of the article from its enrichment, graph entities, affected asset pairs, story cluster, related coverage, and knowledge terms. The generated answer is cached briefly and regenerated after it expires.
+// @Description Generates a contextual explanation of the article from its enrichment, graph entities, affected asset pairs, story cluster, related coverage, and knowledge terms. Completed answers persist until the source changes. Accept application/x-ndjson for incremental delta lines followed by a done line with the saved text. An error line or early disconnect means the response is incomplete.
 // @Tags articles
 // @Param id path string true "Article id (UUID)."
 // @Success 200 {object} explanationResponse "The explanation."
@@ -34,30 +37,11 @@ type explanationResponse struct {
 // @Failure 503 {object} openapi.Error "The explanation service is unavailable."
 // @Router /api/v1/articles/{id}/explain [post]
 func explainArticle(service *Service) gin.HandlerFunc {
-	return func(ctx *gin.Context) {
-		articleID, err := uuid.Parse(ctx.Param("id"))
-		if err != nil {
-			writeFailure(ctx, http.StatusBadRequest, "invalid_id", "The article id must be a UUID.")
-			return
-		}
-		response, err := service.ExplainArticle(ctx.Request.Context(), articleID)
-		switch {
-		case errors.Is(err, ErrNotFound):
-			writeFailure(ctx, http.StatusNotFound, "not_found", "The article does not exist.")
-		case errors.Is(err, ErrUnavailable):
-			slog.Default().ErrorContext(ctx.Request.Context(), "article explanation failed", "error", err)
-			writeFailure(ctx, http.StatusServiceUnavailable, "explanation_unavailable", "The explanation service is not available right now.")
-		case err != nil:
-			slog.Default().ErrorContext(ctx.Request.Context(), "article explanation failed", "error", err)
-			writeFailure(ctx, http.StatusInternalServerError, "internal_error", "The request could not be completed.")
-		default:
-			ctx.JSON(http.StatusOK, response)
-		}
-	}
+	return explain("article", service.explainArticle)
 }
 
 // @Summary Explain one calendar event with AI.
-// @Description Generates a one-shot contextual explanation of the calendar event from its indicator, values, linked entities, affected asset pairs, and recent related coverage. The generated answer is cached briefly and regenerated after it expires.
+// @Description Generates a contextual explanation of the calendar event from its indicator, values, linked entities, affected asset pairs, and recent related coverage. Completed answers persist until the source changes. Accept application/x-ndjson for incremental delta lines followed by a done line with the saved text. An error line or early disconnect means the response is incomplete.
 // @Tags calendar
 // @Param id path string true "Calendar event id (UUID)."
 // @Success 200 {object} explanationResponse "The explanation."
@@ -67,22 +51,47 @@ func explainArticle(service *Service) gin.HandlerFunc {
 // @Failure 503 {object} openapi.Error "The explanation service is unavailable."
 // @Router /api/v1/calendar-events/{id}/explain [post]
 func explainCalendarEvent(service *Service) gin.HandlerFunc {
+	return explain("calendar event", service.explainEvent)
+}
+
+func explain(kind string, run func(context.Context, uuid.UUID, ai.Emit) (explanationResponse, error)) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
-		eventID, err := uuid.Parse(ctx.Param("id"))
+		id, err := uuid.Parse(ctx.Param("id"))
 		if err != nil {
-			writeFailure(ctx, http.StatusBadRequest, "invalid_id", "The calendar event id must be a UUID.")
+			writeFailure(ctx, http.StatusBadRequest, "invalid_id", "The "+kind+" id must be a UUID.")
 			return
 		}
-		response, err := service.ExplainEvent(ctx.Request.Context(), eventID)
+		ctx.Writer.Header().Add("Vary", "Accept")
+		ctx.Header("Cache-Control", "no-store, no-transform")
+		stream := ctx.GetHeader("Accept") == "application/x-ndjson"
+		var emit ai.Emit
+		if stream {
+			ctx.Header("X-Accel-Buffering", "no")
+			emit = func(text string) error {
+				ctx.Header("Content-Type", "application/x-ndjson")
+				if err := json.NewEncoder(ctx.Writer).Encode(gin.H{"delta": text}); err != nil {
+					return err
+				}
+				ctx.Writer.Flush()
+				return nil
+			}
+		}
+		response, err := run(ctx.Request.Context(), id, emit)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			slog.ErrorContext(ctx.Request.Context(), "explanation failed", "kind", kind, "error", err)
+		}
 		switch {
+		case err != nil && ctx.Writer.Written():
+			_ = json.NewEncoder(ctx.Writer).Encode(gin.H{"error": "Explanation interrupted. Try again."})
 		case errors.Is(err, ErrNotFound):
-			writeFailure(ctx, http.StatusNotFound, "not_found", "The calendar event does not exist.")
+			writeFailure(ctx, http.StatusNotFound, "not_found", "The "+kind+" does not exist.")
 		case errors.Is(err, ErrUnavailable):
-			slog.Default().ErrorContext(ctx.Request.Context(), "calendar event explanation failed", "error", err)
 			writeFailure(ctx, http.StatusServiceUnavailable, "explanation_unavailable", "The explanation service is not available right now.")
 		case err != nil:
-			slog.Default().ErrorContext(ctx.Request.Context(), "calendar event explanation failed", "error", err)
 			writeFailure(ctx, http.StatusInternalServerError, "internal_error", "The request could not be completed.")
+		case stream:
+			ctx.Header("Content-Type", "application/x-ndjson")
+			_ = json.NewEncoder(ctx.Writer).Encode(gin.H{"done": true, "text": response.Explanation.Text})
 		default:
 			ctx.JSON(http.StatusOK, response)
 		}
