@@ -40,10 +40,10 @@ func TestProviderScopesAndFailureKinds(t *testing.T) {
 
 func TestCancelledProviderCallReleasesProbe(t *testing.T) {
 	circuit := &fakeCircuit{}
-	fetcher := newFetcher(doerFunc(func(*http.Request) (*http.Response, error) { return nil, context.Canceled }), circuit, discardLogger())
-	fetcher.checkDestination = nil
 	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
+	defer cancel()
+	fetcher := newFetcher(doerFunc(func(*http.Request) (*http.Response, error) { cancel(); return nil, context.Canceled }), circuit, discardLogger())
+	fetcher.checkDestination = nil
 	_, err := fetcher.Fetch(ctx, testConfiguration("api", `{"url":"https://example.com"}`))
 	if !errors.Is(err, context.Canceled) || len(circuit.outcomes) != 1 || !circuit.outcomes[0].Neutral {
 		t.Fatalf("error=%v outcomes=%v", err, circuit.outcomes)
@@ -69,4 +69,16 @@ func (circuit *fakeCircuit) Acquire(_ context.Context, scope string, policy circ
 func (circuit *fakeCircuit) Finish(_ context.Context, _ circuitbreaker.Permit, outcome circuitbreaker.Outcome) error {
 	circuit.outcomes = append(circuit.outcomes, outcome)
 	return nil
+}
+
+func TestCancelledBeforeFetchNeverAcquiresProbe(t *testing.T) {
+	c := &fakeCircuit{}
+	f := newFetcher(doerFunc(func(*http.Request) (*http.Response, error) { t.Fatal("unexpected provider call"); return nil, nil }), c, discardLogger())
+	f.checkDestination = nil
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := f.Fetch(ctx, testConfiguration("api", `{"url":"https://example.com"}`))
+	if !errors.Is(err, context.Canceled) || len(c.outcomes) != 0 {
+		t.Fatalf("error=%v outcomes=%v", err, c.outcomes)
+	}
 }

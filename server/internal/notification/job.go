@@ -12,6 +12,7 @@ import (
 
 	"github.com/Rahmannugar/macro-terminal/server/internal/config"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/safehttp"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/telemetry"
 	"github.com/Rahmannugar/macro-terminal/server/internal/notification/models"
 	"github.com/Rahmannugar/macro-terminal/server/internal/notification/webhook"
@@ -55,28 +56,33 @@ type Repository interface {
 }
 
 type Job struct {
-	WebhookTimeout time.Duration
-	FanOutTimeout  time.Duration
-	repository     Repository
-	logger         *slog.Logger
-	httpClient     *http.Client
-	cipher         *webhook.Cipher
-	clientBaseURL  string
-	wake           chan struct{}
+	destinations    safehttp.DestinationSlots
+	WebhookParallel int
+	FanOutParallel  int
+	WebhookTimeout  time.Duration
+	FanOutTimeout   time.Duration
+	repository      Repository
+	logger          *slog.Logger
+	httpClient      *http.Client
+	cipher          *webhook.Cipher
+	clientBaseURL   string
+	wake            chan struct{}
 }
 
 // NewJob builds the notification job. A nil cipher (or nil httpClient)
 // disables the webhook delivery phase; in-app fan-out keeps working.
 func NewJob(repository Repository, logger *slog.Logger, httpClient *http.Client, cipher *webhook.Cipher, clientBaseURL string) *Job {
 	return &Job{
-		WebhookTimeout: config.DefaultWorker().WebhookDeliveryTimeout,
-		FanOutTimeout:  config.DefaultWorker().NotificationFanOutTimeout,
-		repository:     repository,
-		logger:         logger,
-		httpClient:     httpClient,
-		cipher:         cipher,
-		clientBaseURL:  strings.TrimRight(clientBaseURL, "/"),
-		wake:           make(chan struct{}, 1),
+		WebhookParallel: config.DefaultWorker().WebhookParallel,
+		FanOutParallel:  config.DefaultWorker().FanOutParallel,
+		WebhookTimeout:  config.DefaultWorker().WebhookDeliveryTimeout,
+		FanOutTimeout:   config.DefaultWorker().NotificationFanOutTimeout,
+		repository:      repository,
+		logger:          logger,
+		httpClient:      httpClient,
+		cipher:          cipher,
+		clientBaseURL:   strings.TrimRight(clientBaseURL, "/"),
+		wake:            make(chan struct{}, 1),
 	}
 }
 
@@ -165,37 +171,36 @@ func (job *Job) cycle(ctx context.Context) error {
 		)
 	}
 
-	var processErr error
-	for range batchSize {
-		claimed, err := job.repository.ClaimBatch(ctx, 1, job.FanOutTimeout)
-		if err != nil {
-			return errors.Join(processErr, err)
-		}
-		if len(claimed) == 0 {
-			break
-		}
-		work := claimed[0]
-		stats.claimed++
-		started := time.Now()
-		err = joblease.Run(ctx, job.FanOutTimeout, func(ctx context.Context) error {
-			return job.repository.Heartbeat(ctx, work)
-		}, func(ctx context.Context) error {
-			return job.process(ctx, work, &stats)
-		})
-		telemetry.Processed(ctx, "notification_fanout", started, 1)
-		if err != nil {
-			job.logger.ErrorContext(ctx,
-				"Notification job handling failed",
-				"event", "notification.job_error",
-				"outbox_id", work.ID,
-				"error", err,
-			)
-			if ctx.Err() != nil {
-				return ctx.Err()
+	count, processErr := joblease.Drain(ctx, batchSize, job.FanOutParallel,
+		func(ctx context.Context, n int32) ([]models.ClaimedJob, error) {
+			return job.repository.ClaimBatch(ctx, n, job.FanOutTimeout)
+		},
+		func(ctx context.Context, work models.ClaimedJob) (cycleStats, error) {
+			var item cycleStats
+			started := time.Now()
+			err := joblease.Run(ctx, job.FanOutTimeout, func(ctx context.Context) error {
+				return job.repository.Heartbeat(ctx, work)
+			}, func(ctx context.Context) error {
+				return job.process(ctx, work, &item)
+			})
+			telemetry.Processed(ctx, "notification_fanout", started, 1)
+			if err != nil {
+				job.logger.ErrorContext(ctx,
+					"Notification job handling failed",
+					"event", "notification.job_error",
+					"outbox_id", work.ID,
+					"error", err,
+				)
 			}
-			processErr = errors.Join(processErr, err)
-		}
-	}
+			return item, err
+		}, func(item cycleStats) {
+			stats.fannedOut += item.fannedOut
+			stats.created += item.created
+			stats.reused += item.reused
+			stats.failedBackoff += item.failedBackoff
+			stats.failedPermanent += item.failedPermanent
+		})
+	stats.claimed = count
 
 	if err := job.webhookCycle(ctx, &stats); err != nil {
 		if ctx.Err() != nil {
@@ -228,37 +233,36 @@ func (job *Job) webhookCycle(ctx context.Context, stats *cycleStats) error {
 	}
 	stats.webhookEnqueued = enqueued
 
-	var processErr error
-	for range webhookBatchSize {
-		claimed, err := job.repository.ClaimWebhookBatch(ctx, 1, job.WebhookTimeout)
-		if err != nil {
-			return errors.Join(processErr, err)
-		}
-		if len(claimed) == 0 {
-			break
-		}
-		work := claimed[0]
-		stats.webhookClaimed++
-		started := time.Now()
-		err = joblease.Run(ctx, job.WebhookTimeout, func(ctx context.Context) error {
-			return job.repository.HeartbeatWebhook(ctx, work)
-		}, func(ctx context.Context) error {
-			return job.deliverWebhook(ctx, work, stats)
-		})
-		telemetry.Processed(ctx, "webhook_delivery", started, 1)
-		if err != nil {
-			job.logger.ErrorContext(ctx,
-				"Webhook delivery handling failed",
-				"event", "notification.webhook_job_error",
-				"outbox_id", work.ID,
-				"error", err,
-			)
-			if ctx.Err() != nil {
-				return ctx.Err()
+	count, processErr := joblease.Drain(ctx, webhookBatchSize, job.WebhookParallel,
+		func(ctx context.Context, n int32) ([]models.WebhookClaim, error) {
+			return job.repository.ClaimWebhookBatch(ctx, n, job.WebhookTimeout)
+		},
+		func(ctx context.Context, work models.WebhookClaim) (cycleStats, error) {
+			var item cycleStats
+			started := time.Now()
+			err := joblease.Run(ctx, job.WebhookTimeout, func(ctx context.Context) error {
+				return job.repository.HeartbeatWebhook(ctx, work)
+			}, func(ctx context.Context) error {
+				return job.deliverWebhook(ctx, work, &item)
+			})
+			telemetry.Processed(ctx, "webhook_delivery", started, 1)
+			if err != nil {
+				job.logger.ErrorContext(ctx,
+					"Webhook delivery handling failed",
+					"event", "notification.webhook_job_error",
+					"outbox_id", work.ID,
+					"error", err,
+				)
 			}
-			processErr = err
-		}
-	}
+			return item, err
+		}, func(item cycleStats) {
+			stats.webhookSent += item.webhookSent
+			stats.webhookDisconnected += item.webhookDisconnected
+			stats.webhookFailedBackoff += item.webhookFailedBackoff
+			stats.webhookFailedPermanent += item.webhookFailedPermanent
+		})
+	stats.webhookClaimed = count
+
 	return processErr
 }
 
@@ -369,6 +373,11 @@ func (job *Job) post(ctx context.Context, endpoint string, body []byte) error {
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("User-Agent", "MacroTerminal/1.0")
 
+	release, err := job.destinations.Acquire(ctx, endpoint, 1)
+	if err != nil {
+		return err
+	}
+	defer release()
 	response, err := job.httpClient.Do(request)
 	if err != nil {
 		telemetry.Transition(ctx, "webhook_delivery", "unconfirmed", 1)

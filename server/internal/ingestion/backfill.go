@@ -7,11 +7,13 @@ import (
 	"log/slog"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	marketmodels "github.com/Rahmannugar/macro-terminal/server/internal/market/models"
 	"github.com/Rahmannugar/macro-terminal/server/internal/sources/models"
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -68,6 +70,7 @@ type BackfillCandleStore interface {
 // the provider) is recorded once so the next pass moves on instead of
 // refetching it forever.
 type BackfillJob struct {
+	Parallel       int
 	configurations ConfigurationSource
 	pairs          PairSource
 	candles        BackfillCandleStore
@@ -153,16 +156,52 @@ func (job *BackfillJob) backfill(ctx context.Context) {
 		pairIDs[pair.Symbol] = pair.ID
 	}
 
-	stats := backfillStats{}
+	// Keep requests to one provider ordered while independent hosts make progress.
+	hosts := map[string][]models.SourceConfigurationWithSource{}
 	for _, configuration := range configurations {
 		if configuration.SourceType != "candles" {
 			continue
 		}
-		if ctx.Err() != nil {
-			return
+		var doc struct {
+			URL string `json:"url"`
 		}
-		stats.configurations++
-		job.backfillConfiguration(ctx, configuration, pairIDs, &stats)
+		if err := json.Unmarshal(configuration.Config, &doc); err != nil {
+			continue
+		}
+		address, err := url.Parse(doc.URL)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(address.Hostname())
+		hosts[host] = append(hosts[host], configuration)
+	}
+	var group errgroup.Group
+	group.SetLimit(max(1, job.Parallel))
+	results := make(chan backfillStats, len(hosts))
+	for _, sources := range hosts {
+		group.Go(func() error {
+			stats := backfillStats{}
+			for _, configuration := range sources {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				stats.configurations++
+				job.backfillConfiguration(ctx, configuration, pairIDs, &stats)
+			}
+			results <- stats
+			return nil
+		})
+	}
+	if group.Wait() != nil {
+		return
+	}
+	close(results)
+	var stats backfillStats
+	for r := range results {
+		stats.configurations += r.configurations
+		stats.windows += r.windows
+		stats.empty += r.empty
+		stats.candles += r.candles
 	}
 	if stats.windows > 0 {
 		job.logger.InfoContext(ctx, "Backfill cycle finished",

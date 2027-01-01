@@ -151,41 +151,31 @@ func (job *Job) cycle(ctx context.Context) error {
 		return err
 	}
 
-	processed := 0
-	for processed < int(job.Limits.Claim) {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		limit := min(int(job.Limits.Claim)-processed, job.Limits.Enrichment)
-		claimed, err := job.repository.ClaimBatch(ctx, int32(limit), job.Limits.EnrichmentTimeout)
-		if err != nil {
-			return err
-		}
-		if len(claimed) == 0 {
-			if stats.reclaimed > 0 {
-				job.logCycle(ctx, &stats)
+	total, err := joblease.DrainBatches(ctx, int(job.Limits.Claim), job.Limits.Enrichment, func() int { return job.Limits.EnrichmentParallel },
+		func(ctx context.Context, limit int32) ([]models.ClaimedJob, error) {
+			return job.repository.ClaimBatch(ctx, limit, job.Limits.EnrichmentTimeout)
+		}, func(ctx context.Context, claimed []models.ClaimedJob, first bool) error {
+			var local cycleStats
+			if first {
+				local = stats
 			}
-			return nil
-		}
-		stats.claimed = len(claimed)
-		started := time.Now()
-		err = joblease.Run(ctx, job.Limits.EnrichmentTimeout, func(ctx context.Context) error {
-			return job.repository.Heartbeat(ctx, claimed[0].AttemptID)
-		}, func(ctx context.Context) error {
-			return job.processBatch(ctx, claimed, known, codes, &stats)
-		})
-		telemetry.Processed(ctx, "enrichment", started, len(claimed))
-		if err != nil {
+			local.claimed = len(claimed)
+			started := time.Now()
+			err := joblease.Run(ctx, job.Limits.EnrichmentTimeout, func(ctx context.Context) error {
+				return job.repository.Heartbeat(ctx, claimed[0].AttemptID)
+			}, func(ctx context.Context) error {
+				return job.processBatch(ctx, claimed, known, codes, &local)
+			})
+			telemetry.Processed(ctx, "enrichment", started, len(claimed))
 			return err
-		}
-		if len(claimed) < limit {
-			return nil
-		}
-		processed += len(claimed)
-		stats = cycleStats{}
+		})
+	if total == 0 && stats.reclaimed > 0 {
+		job.logCycle(ctx, &stats)
 	}
-	job.Wake()
-	return nil
+	if total == int(job.Limits.Claim) {
+		job.Wake()
+	}
+	return err
 }
 
 type pendingWork struct {

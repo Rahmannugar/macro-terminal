@@ -36,6 +36,7 @@ type Repository interface {
 }
 
 type Job struct {
+	admission  admission
 	Limits     config.Worker
 	repository Repository
 	indexer    vector.Indexer
@@ -137,39 +138,33 @@ func (job *Job) cycle(ctx context.Context) error {
 		)
 	}
 
-	var result error
-	for remaining := int(job.Limits.Claim); remaining > 0; {
-		if ctx.Err() != nil {
-			return errors.Join(result, ctx.Err())
-		}
-		limit := min(remaining, job.Limits.Indexing)
-		claimed, err := job.repository.ClaimBatch(ctx, int32(limit), job.Limits.IndexingTimeout)
-		if err != nil {
-			return errors.Join(result, err)
-		}
-		if len(claimed) == 0 {
-			if stats.reclaimed > 0 {
-				job.logCycle(ctx, stats)
+	limit := func() int { return job.admission.limit(job.Limits.IndexingParallel) }
+	telemetry.IndexingLimit(ctx, limit())
+	total, err := joblease.DrainBatches(ctx, int(job.Limits.Claim), job.Limits.Indexing, limit,
+		func(ctx context.Context, limit int32) ([]models.ClaimedJob, error) {
+			return job.repository.ClaimBatch(ctx, limit, job.Limits.IndexingTimeout)
+		}, func(ctx context.Context, claimed []models.ClaimedJob, first bool) error {
+			var local cycleStats
+			if first {
+				local = stats
 			}
-			return result
-		}
-		stats.claimed = len(claimed)
-		started := time.Now()
-		err = joblease.Run(ctx, job.Limits.IndexingTimeout, func(ctx context.Context) error {
-			return job.repository.Heartbeat(ctx, claimed[0].AttemptID)
-		}, func(ctx context.Context) error {
-			return job.processBatch(ctx, claimed, stats)
+			local.claimed = len(claimed)
+			started := time.Now()
+			err := joblease.Run(ctx, job.Limits.IndexingTimeout, func(ctx context.Context) error {
+				return job.repository.Heartbeat(ctx, claimed[0].AttemptID)
+			}, func(ctx context.Context) error {
+				return job.processBatch(ctx, claimed, local)
+			})
+			telemetry.Processed(ctx, "indexing", started, len(claimed))
+			return err
 		})
-		telemetry.Processed(ctx, "indexing", started, len(claimed))
-		result = errors.Join(result, err)
-		if len(claimed) < limit {
-			return result
-		}
-		remaining -= len(claimed)
-		stats = cycleStats{}
+	if total == 0 && stats.reclaimed > 0 {
+		job.logCycle(ctx, stats)
 	}
-	job.Wake()
-	return result
+	if total == int(job.Limits.Claim) {
+		job.Wake()
+	}
+	return err
 }
 
 func (job *Job) processBatch(ctx context.Context, claimed []models.ClaimedJob, stats cycleStats) error {
@@ -199,13 +194,25 @@ func (job *Job) processBatch(ctx context.Context, claimed []models.ClaimedJob, s
 			continue
 		}
 		input := vector.Article{ID: article.ID, PublishedAt: publishedAt(article), Title: article.Title, Content: article.Content, IndexStartedAt: work.StartedAt}
-		if work.Attempts > 1 {
-			exists, err := job.indexer.HasCurrentVector(ctx, input)
-			if err != nil {
-				processErr = errors.Join(processErr, job.fail(ctx, work, &stats, err))
+		loaded = append(loaded, claimedArticle{claim: work, article: input})
+	}
+	if len(loaded) > 0 {
+		inputs := make([]vector.Article, len(loaded))
+		for i, item := range loaded {
+			inputs[i] = item.article
+		}
+		current, lookupErr := job.indexer.CurrentArticleVectors(ctx, inputs)
+		pending := loaded[:0]
+		for _, item := range loaded {
+			work := item.claim
+			if lookupErr != nil {
+				if ctx.Err() != nil {
+					return errors.Join(processErr, ctx.Err())
+				}
+				processErr = errors.Join(processErr, job.fail(ctx, work, &stats, lookupErr))
 				continue
 			}
-			if exists {
+			if current[work.ArticleID] {
 				if err := job.repository.Complete(ctx, work); err != nil {
 					processErr = errors.Join(processErr, err)
 				} else {
@@ -213,13 +220,14 @@ func (job *Job) processBatch(ctx context.Context, claimed []models.ClaimedJob, s
 				}
 				continue
 			}
+			if work.Attempts > maxAttempts {
+				stats.failedPermanent++
+				processErr = errors.Join(processErr, job.repository.FailPermanently(ctx, work, "indexing attempt budget exhausted after interrupted execution"))
+				continue
+			}
+			pending = append(pending, item)
 		}
-		if work.Attempts > maxAttempts {
-			stats.failedPermanent++
-			processErr = errors.Join(processErr, job.repository.FailPermanently(ctx, work, "indexing attempt budget exhausted after interrupted execution"))
-			continue
-		}
-		loaded = append(loaded, claimedArticle{claim: work, article: input})
+		loaded = pending
 	}
 	if len(loaded) == 0 {
 		job.logCycle(ctx, stats)
@@ -231,9 +239,19 @@ func (job *Job) processBatch(ctx context.Context, claimed []models.ClaimedJob, s
 	for index, item := range loaded {
 		articles[index] = item.article
 	}
-	storeErrs, batchErr := job.indexer.StoreArticles(ctx, articles)
+	storeErrs, inference, batchErr := job.indexer.StoreArticles(ctx, articles)
 	if batchErr == nil && len(storeErrs) != len(articles) {
 		batchErr = fmt.Errorf("vector store returned %d results for %d articles", len(storeErrs), len(articles))
+	}
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		failed := batchErr != nil
+		for _, err := range storeErrs {
+			if err != nil {
+				failed = true
+				break
+			}
+		}
+		job.observeInference(ctx, inference, failed, len(articles) == job.Limits.Indexing)
 	}
 	if batchErr != nil {
 		job.logger.WarnContext(ctx,

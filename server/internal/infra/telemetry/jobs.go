@@ -50,3 +50,15 @@ func QueueDepth(ctx context.Context, stage, state string, count int64) {
 func QueueAge(ctx context.Context, stage, state string, seconds float64) {
 	oldest.Record(ctx, seconds, metric.WithAttributes(attribute.String("stage", stage), attribute.String("queue_state", state)))
 }
+
+var (
+	vectorLatency, _ = jobMeter.Float64Histogram("macro_terminal.vector.duration", metric.WithUnit("s"), metric.WithExplicitBucketBoundaries(0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 20, 30, 45, 60, 90, 120))
+	indexingLimit, _ = jobMeter.Int64Gauge("macro_terminal.indexing.concurrency.limit")
+)
+
+func VectorDuration(ctx context.Context, operation string, elapsed time.Duration, err error) {
+	vectorLatency.Record(ctx, elapsed.Seconds(), metric.WithAttributes(attribute.String("operation", operation), attribute.Bool("failed", err != nil)))
+}
+func IndexingLimit(ctx context.Context, n int) {
+	indexingLimit.Record(ctx, int64(n))
+}

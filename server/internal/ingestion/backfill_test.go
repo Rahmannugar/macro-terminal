@@ -1,6 +1,7 @@
 package ingestion
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -382,4 +383,41 @@ func TestSubtractCheckSplitsAroundCoverage(t *testing.T) {
 	if !segments[1].From.Equal(base.Add(2*time.Hour)) || !segments[1].To.Equal(base.Add(3*time.Hour)) {
 		t.Errorf("second segment = %v, want [2h, 3h)", segments[1])
 	}
+}
+
+type parallelWindowFetcher struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (f parallelWindowFetcher) Fetch(ctx context.Context, _ models.SourceConfigurationWithSource) (Result, error) {
+	f.started <- struct{}{}
+	select {
+	case <-ctx.Done():
+		return Result{}, ctx.Err()
+	case <-f.release:
+		return Result{}, context.Canceled
+	}
+}
+func TestBackfillIndependentHosts(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Minute)
+	a, b := binanceConfiguration(uuid.New()), binanceConfiguration(uuid.New())
+	b.Config = bytes.Replace(b.Config, []byte("data-api.binance.vision"), []byte("other.example"), 1)
+	job := backfillJobFixture([]models.SourceConfigurationWithSource{a, b}, &fakeBackfillStore{gaps: []marketmodels.TimeWindow{{From: now.Add(-time.Hour), To: now}}}, nil, now)
+	f := parallelWindowFetcher{make(chan struct{}, 2), make(chan struct{})}
+	job.fetcher = f
+	job.Parallel = 2
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); job.backfill(ctx) }()
+	for range 2 {
+		select {
+		case <-f.started:
+		case <-ctx.Done():
+			t.Fatal("hosts did not overlap")
+		}
+	}
+	close(f.release)
+	<-done
 }

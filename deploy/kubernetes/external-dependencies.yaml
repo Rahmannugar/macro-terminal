@@ -162,3 +162,36 @@ endpoints:
   - addresses: ["10.0.1.1"]
     conditions:
       ready: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ahnlich-ai-search
+  namespace: macro-terminal
+  labels:
+    app.kubernetes.io/part-of: macro-terminal
+spec:
+  type: ClusterIP
+  ports:
+    - name: tcp
+      port: 1370
+      protocol: TCP
+      targetPort: 1371
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: ahnlich-ai-search-docker
+  namespace: macro-terminal
+  labels:
+    kubernetes.io/service-name: ahnlich-ai-search
+    endpointslice.kubernetes.io/managed-by: macro-terminal-vps
+addressType: IPv4
+ports:
+  - name: tcp
+    protocol: TCP
+    port: 1371
+endpoints:
+  - addresses: ["10.0.1.1"]
+    conditions:
+      ready: true

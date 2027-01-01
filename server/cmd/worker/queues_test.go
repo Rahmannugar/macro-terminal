@@ -39,7 +39,7 @@ func TestQueueSnapshotSeparatesDelayedFromWaiting(t *testing.T) {
 	if rows.Err() != nil || len(seen) != 4 || !seen["hydration"] {
 		t.Fatalf("stages=%v error=%v", seen, rows.Err())
 	}
-	if err := sampleQueues(ctx, pool, slog.Default()); err != nil {
+	if err := sampleQueues(ctx, pool, slog.Default(), nil); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -251,6 +251,12 @@ func run() (runError error) {
 		logger,
 	)
 
+	notificationJob.FanOutParallel = cfg.Worker.FanOutParallel
+	notificationJob.WebhookParallel = cfg.Worker.WebhookParallel
+	emailJob.EmailParallel = cfg.Worker.EmailParallel
+	ingestionRunner.Parallel = cfg.Worker.SourceParallel
+	backfillJob.Parallel = cfg.Worker.BackfillParallel
+	pressure := &queuePressure{high: int64(cfg.Worker.QueueHighWater), set: ingestionRunner.SetArticlePressure}
 	hydrationJob.Limits = cfg.Worker
 	clusteringJob.Limits = cfg.Worker
 	enrichmentJob.Limits = cfg.Worker
@@ -258,7 +264,7 @@ func run() (runError error) {
 	tasks := []workerTask{
 		{name: "circuit-monitor", run: dependencyCircuits.Monitor},
 		{name: "database-monitor", run: func(ctx context.Context) error { return database.Monitor(ctx, databasePool) }},
-		{name: "queue-monitor", run: func(ctx context.Context) error { return monitorQueues(ctx, databasePool, logger) }},
+		{name: "queue-monitor", run: func(ctx context.Context) error { return monitorQueues(ctx, databasePool, logger, pressure) }},
 		{name: "ingestion-runner", run: ingestionRunner.Run},
 		{name: "schedule-listener", run: func(ctx context.Context) error {
 			return database.Listen(ctx, logger, cfg.Database.ConnectionString(), scheduleChangeChannel, ingestionRunner.Wake)

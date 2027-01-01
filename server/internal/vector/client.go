@@ -16,13 +16,14 @@ type Article struct {
 }
 
 type Indexer interface {
+	CurrentArticleVectors(context.Context, []Article) (map[uuid.UUID]bool, error)
 	HasCurrentVector(ctx context.Context, article Article) (bool, error)
 	StoreArticle(ctx context.Context, article Article) error
 	// StoreArticles embeds the batch in as few provider calls as possible and
 	// stores each vector; the returned errors align with the input order
-	// (nil entry = stored). The second return is a batch-level failure that
+	// (nil entry = stored). The duration covers inference only. A batch-level failure
 	// leaves every input unstored.
-	StoreArticles(ctx context.Context, articles []Article) ([]error, error)
+	StoreArticles(ctx context.Context, articles []Article) ([]error, time.Duration, error)
 	// DeleteArticles removes each article's vector by its predicate; missing articles are a no-op.
 	DeleteArticles(ctx context.Context, ids []uuid.UUID) error
 }
@@ -42,7 +43,7 @@ type Neighbor struct {
 
 type Client interface {
 	ExistingArticleVectors(context.Context, []uuid.UUID) ([]uuid.UUID, error)
-	CurrentArticleVectors(context.Context, []Article) (map[uuid.UUID]bool, error)
+
 	Indexer
 	Searcher
 }

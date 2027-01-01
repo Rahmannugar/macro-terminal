@@ -51,6 +51,11 @@ spec:
           {{- else }}
           image: {{ printf "%s:%s" $root.Values.image.server $root.Values.image.tag | quote }}
           args: [{{ printf "/usr/local/bin/%s" $component | quote }}]
+          {{- if eq $component "api" }}
+          env:
+            - name: MACRO_TERMINAL_AHNLICH_AI_ADDR
+              value: "ahnlich-ai-search:1370"
+          {{- end }}
           envFrom:
             - configMapRef:
                 name: {{ required "existingConfigMap is required" $root.Values.existingConfigMap }}

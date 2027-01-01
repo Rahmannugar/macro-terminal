@@ -16,12 +16,27 @@ var queueSnapshot string
 //go:embed unqueued.sql
 var missingSnapshot string
 
-func monitorQueues(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger) error {
+type queuePressure struct {
+	high int64
+	slow bool
+	set  func(bool)
+}
+
+func (p *queuePressure) update(ctx context.Context, logger *slog.Logger, peak int64) {
+	slow := peak >= p.high || (p.slow && peak > p.high/2)
+	if slow == p.slow {
+		return
+	}
+	p.slow = slow
+	p.set(slow)
+	logger.InfoContext(ctx, "Article polling cadence changed", "event", "worker.backpressure", "slow", slow, "backlog", peak, "threshold", p.high)
+}
+func monitorQueues(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger, pressure *queuePressure) error {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
 		sample, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := sampleQueues(sample, pool, logger)
+		err := sampleQueues(sample, pool, logger, pressure)
 		cancel()
 		if err != nil && ctx.Err() == nil {
 			logger.ErrorContext(ctx, "Queue measurement unavailable", "event", "worker.queue_unavailable", "error", err)
@@ -34,7 +49,8 @@ func monitorQueues(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger)
 	}
 }
 
-func sampleQueues(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger) error {
+func sampleQueues(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger, pressure *queuePressure) error {
+	depths := map[string]int64{}
 	rows, err := pool.Query(ctx, queueSnapshot)
 	if err != nil {
 		return err
@@ -47,6 +63,7 @@ func sampleQueues(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger) 
 		if err := rows.Scan(&stage, &ready, &busy, &deferred, &retrying, &failed, &wait, &age); err != nil {
 			return err
 		}
+		depths[stage] = ready + busy + retrying + deferred
 		for state, n := range map[string]int64{"queued": ready, "processing": busy, "deferred": deferred, "retrying": retrying, "failed": failed} {
 			telemetry.QueueDepth(ctx, stage, state, n)
 		}
@@ -68,8 +85,19 @@ func sampleQueues(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger) 
 		if err := missing.Scan(&stage, &count); err != nil {
 			return err
 		}
+		depths[stage] += count
 		telemetry.QueueDepth(ctx, stage, "unqueued", count)
 		logger.InfoContext(ctx, "Eligible articles awaiting discovery", "event", "worker.eligible", "stage", stage, "unqueued", count)
 	}
-	return missing.Err()
+	if err := missing.Err(); err != nil {
+		return err
+	}
+	var peak int64
+	for _, n := range depths {
+		peak = max(peak, n)
+	}
+	if pressure != nil {
+		pressure.update(ctx, logger, peak)
+	}
+	return nil
 }

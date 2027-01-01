@@ -20,9 +20,32 @@ services:
         host_ip: "${MACRO_TERMINAL_DEPENDENCY_BIND_ADDRESS:?set the private Docker bridge gateway}"
         protocol: tcp
   ahnlich-ai:
+    image: ghcr.io/deven96/ahnlich-ai@sha256:48deeb86510d6e1c9b153bdf5326981bf908965eb086c4aab8e64912cde668c6
+    cpus: 1.5
     ports:
       - target: 1370
         published: "1370"
+        host_ip: "${MACRO_TERMINAL_DEPENDENCY_BIND_ADDRESS:?set the private Docker bridge gateway}"
+        protocol: tcp
+  ahnlich-ai-search:
+    cpus: 1.0
+    image: ghcr.io/deven96/ahnlich-ai@sha256:48deeb86510d6e1c9b153bdf5326981bf908965eb086c4aab8e64912cde668c6
+    command: >
+      "ahnlich-ai run --host 0.0.0.0 --without-db
+      --supported-models bge-base-en-v1.5
+      --model-cache-location /root/.ahnlich/models"
+    volumes:
+      - ahnlich-search-models:/root/.ahnlich/models
+    healthcheck:
+      test: ["CMD-SHELL", "echo 'PING' | ahnlich-cli ahnlich --agent ai --host 127.0.0.1 --port 1370 --no-interactive"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 3m
+    restart: unless-stopped
+    ports:
+      - target: 1370
+        published: "1371"
         host_ip: "${MACRO_TERMINAL_DEPENDENCY_BIND_ADDRESS:?set the private Docker bridge gateway}"
         protocol: tcp
   otel-collector:
@@ -31,3 +54,5 @@ services:
         published: "4318"
         host_ip: "${MACRO_TERMINAL_DEPENDENCY_BIND_ADDRESS:?set the private Docker bridge gateway}"
         protocol: tcp
+volumes:
+  ahnlich-search-models:

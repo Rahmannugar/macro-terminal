@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	articlemodels "github.com/Rahmannugar/macro-terminal/server/internal/articles/models"
@@ -90,7 +91,8 @@ type Runner struct {
 	tick           time.Duration
 	now            func() time.Time
 	wake           chan struct{}
-	concurrency    int
+	Parallel       int
+	slow           atomic.Bool
 }
 
 // NewRunner builds the schedule loop. The notifier may be nil, in which case
@@ -121,7 +123,7 @@ func NewRunner(
 		tick:           runnerTick,
 		now:            time.Now,
 		wake:           make(chan struct{}, 1),
-		concurrency:    runnerConcurrency,
+		Parallel:       runnerConcurrency,
 	}
 }
 
@@ -156,6 +158,16 @@ func (runner *Runner) Wake() {
 	}
 }
 
+// Slow article polling before claiming work. Price and calendar feeds have separate consumers.
+func (runner *Runner) SetArticlePressure(slow bool) { runner.slow.Store(slow) }
+func (runner *Runner) cadence(source models.SourceConfigurationWithSource) time.Duration {
+	interval := runner.cadences.For(source.SourceName, source.SourceType)
+	if runner.slow.Load() && source.SourceType != "candles" && source.SourceType != "calendar" {
+		return interval * 2
+	}
+	return interval
+}
+
 // runDue checks cadence before preparing shared inputs. Each slot then
 // claims its own run against the current database state.
 func (runner *Runner) runDue(ctx context.Context) {
@@ -176,7 +188,7 @@ func (runner *Runner) runDue(ctx context.Context) {
 	var due []models.SourceConfigurationWithSource
 	for _, configuration := range configurations {
 		if configuration.LastRunAt != nil &&
-			now.Sub(*configuration.LastRunAt) < runner.cadences.For(configuration.SourceName, configuration.SourceType) {
+			now.Sub(*configuration.LastRunAt) < runner.cadence(configuration) {
 			continue
 		}
 		due = append(due, configuration)
@@ -228,7 +240,7 @@ func (runner *Runner) runDue(ctx context.Context) {
 	}
 
 	var group errgroup.Group
-	group.SetLimit(runner.concurrency)
+	group.SetLimit(runner.Parallel)
 	for _, configuration := range due {
 		configuration := configuration
 		group.Go(func() error {
@@ -251,7 +263,7 @@ func (runner *Runner) runSource(
 		return
 	}
 	id, attempt := configuration.ID, uuid.New()
-	dueBefore := dispatch.Add(-runner.cadences.For(configuration.SourceName, configuration.SourceType))
+	dueBefore := dispatch.Add(-runner.cadence(configuration))
 	started := time.Now()
 	claimed, reclaimed, err := runner.configurations.ClaimSourceRun(ctx, id, attempt, dispatch, dueBefore, runner.timeout)
 	if err != nil {

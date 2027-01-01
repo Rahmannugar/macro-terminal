@@ -199,3 +199,20 @@ func TestValidateRequiresOTPAndResendConfiguration(t *testing.T) {
 		t.Errorf("Validate with required configuration: %v", err)
 	}
 }
+
+func TestWorkerParallelLimits(t *testing.T) {
+	setRequiredEnvironment(t)
+	t.Setenv("MACRO_TERMINAL_WORKER_INDEXING_PARALLEL", "2")
+	t.Setenv("MACRO_TERMINAL_WORKER_ENRICHMENT_PARALLEL", "3")
+	t.Setenv("MACRO_TERMINAL_WORKER_QUEUE_HIGH_WATER", "120")
+	cfg, err := Load()
+	if err != nil || cfg.Worker.IndexingParallel != 2 || cfg.Worker.EnrichmentParallel != 3 || cfg.Worker.QueueHighWater != 120 {
+		t.Fatalf("limits %+v, error %v", cfg.Worker, err)
+	}
+	for _, n := range []string{"0", "-1", "5", "33"} {
+		t.Setenv("MACRO_TERMINAL_WORKER_INDEXING_PARALLEL", n)
+		if _, err := Load(); err == nil {
+			t.Fatalf("accepted parallelism %s", n)
+		}
+	}
+}

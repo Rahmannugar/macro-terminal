@@ -40,6 +40,9 @@ const (
 )
 
 type Worker struct {
+	IndexingParallel, EnrichmentParallel                                      int
+	FanOutParallel, WebhookParallel, EmailParallel                            int
+	BackfillParallel, SourceParallel, QueueHighWater                          int
 	Enqueue, Claim                                                            int32
 	Hydration, Clustering, Enrichment, Indexing                               int
 	EnrichmentTimeout, HydrationTimeout, IndexingTimeout, ClusteringTimeout   time.Duration
@@ -49,7 +52,32 @@ type Worker struct {
 }
 
 func DefaultWorker() Worker {
-	return Worker{Enqueue: 100, Claim: 200, Hydration: 50, Clustering: 50, Enrichment: 10, Indexing: 10, EnrichmentTimeout: 2 * time.Minute, HydrationTimeout: 2 * time.Minute, IndexingTimeout: 2 * time.Minute, ClusteringTimeout: 2 * time.Minute, WebhookDeliveryTimeout: 45 * time.Second, EmailDeliveryTimeout: 45 * time.Second, IngestionTimeout: 2 * time.Minute, BackfillTimeout: 2 * time.Minute, RetentionTimeout: 2 * time.Minute, NotificationFanOutTimeout: 2 * time.Minute}
+	return Worker{
+		IndexingParallel:          4,
+		EnrichmentParallel:        2,
+		FanOutParallel:            4,
+		WebhookParallel:           4,
+		EmailParallel:             2,
+		BackfillParallel:          2,
+		SourceParallel:            8,
+		QueueHighWater:            1000,
+		Enqueue:                   100,
+		Claim:                     200,
+		Hydration:                 50,
+		Clustering:                50,
+		Enrichment:                10,
+		Indexing:                  10,
+		EnrichmentTimeout:         2 * time.Minute,
+		HydrationTimeout:          2 * time.Minute,
+		IndexingTimeout:           2 * time.Minute,
+		ClusteringTimeout:         2 * time.Minute,
+		WebhookDeliveryTimeout:    45 * time.Second,
+		EmailDeliveryTimeout:      45 * time.Second,
+		IngestionTimeout:          2 * time.Minute,
+		BackfillTimeout:           2 * time.Minute,
+		RetentionTimeout:          2 * time.Minute,
+		NotificationFanOutTimeout: 2 * time.Minute,
+	}
 }
 
 type Config struct {
@@ -157,12 +185,26 @@ func Load() (Config, error) {
 		{"hydration_concurrency", func(n int) { limits.Hydration = n }},
 		{"clustering_concurrency", func(n int) { limits.Clustering = n }},
 		{"enrichment_batch", func(n int) { limits.Enrichment = n }},
+		{"indexing_parallel", func(n int) { limits.IndexingParallel = n }},
+		{"enrichment_parallel", func(n int) { limits.EnrichmentParallel = n }},
+		{"fan_out_parallel", func(n int) { limits.FanOutParallel = n }},
+		{"webhook_parallel", func(n int) { limits.WebhookParallel = n }},
+		{"email_parallel", func(n int) { limits.EmailParallel = n }},
+		{"backfill_parallel", func(n int) { limits.BackfillParallel = n }},
+		{"source_parallel", func(n int) { limits.SourceParallel = n }},
+		{"queue_high_water", func(n int) { limits.QueueHighWater = n }},
 		{"indexing_batch", func(n int) { limits.Indexing = n }},
 	} {
 		if raw := strings.TrimSpace(k.String("worker." + setting.key)); raw != "" {
 			n, err := strconv.ParseInt(raw, 10, 32)
 			if err != nil || n < 1 {
 				return Config{}, fmt.Errorf("worker.%s must be a positive integer", setting.key)
+			}
+			if setting.key == "indexing_parallel" && n > 4 {
+				return Config{}, fmt.Errorf("worker.indexing_parallel cannot exceed 4")
+			}
+			if strings.HasSuffix(setting.key, "_parallel") && n > 32 {
+				return Config{}, fmt.Errorf("worker.%s cannot exceed 32", setting.key)
 			}
 			setting.set(int(n))
 		}

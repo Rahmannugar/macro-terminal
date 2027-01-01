@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -38,6 +39,7 @@ func TestAhnlichPauseDoesNotExhaustJobAttempts(t *testing.T) {
 const batchSize = 200
 
 type fakeRepository struct {
+	mu         sync.Mutex
 	claimed    []models.ClaimedJob
 	claimCalls int
 	articles   map[uuid.UUID]models.Article
@@ -70,6 +72,8 @@ func (repository *fakeRepository) ClaimBatch(_ context.Context, limit int32, _ t
 }
 
 func (repository *fakeRepository) Complete(_ context.Context, work models.ClaimedJob) error {
+	repository.mu.Lock()
+	defer repository.mu.Unlock()
 	repository.completed = append(repository.completed, work.ID)
 	return nil
 }
@@ -98,14 +102,23 @@ func (repository *fakeRepository) Article(_ context.Context, id uuid.UUID) (mode
 func (*fakeRepository) Heartbeat(context.Context, uuid.UUID) error { return nil }
 
 type fakeIndexer struct {
-	exists   bool
-	largest  int
-	err      error
-	itemErrs []error
-	calls    int
-	last     vector.Article
+	mu        sync.Mutex
+	currentID uuid.UUID
+	exists    bool
+	largest   int
+	err       error
+	itemErrs  []error
+	calls     int
+	last      vector.Article
 }
 
+func (indexer *fakeIndexer) CurrentArticleVectors(_ context.Context, articles []vector.Article) (map[uuid.UUID]bool, error) {
+	result := map[uuid.UUID]bool{}
+	for _, a := range articles {
+		result[a.ID] = indexer.exists || a.ID == indexer.currentID
+	}
+	return result, nil
+}
 func (indexer *fakeIndexer) HasCurrentVector(context.Context, vector.Article) (bool, error) {
 	return indexer.exists, nil
 }
@@ -116,10 +129,12 @@ func (indexer *fakeIndexer) StoreArticle(_ context.Context, article vector.Artic
 	return indexer.err
 }
 
-func (indexer *fakeIndexer) StoreArticles(_ context.Context, articles []vector.Article) ([]error, error) {
+func (indexer *fakeIndexer) StoreArticles(_ context.Context, articles []vector.Article) ([]error, time.Duration, error) {
+	indexer.mu.Lock()
+	defer indexer.mu.Unlock()
 	indexer.largest = max(indexer.largest, len(articles))
 	if indexer.err != nil {
-		return nil, indexer.err
+		return nil, 0, indexer.err
 	}
 	errs := make([]error, len(articles))
 	for index, article := range articles {
@@ -130,7 +145,7 @@ func (indexer *fakeIndexer) StoreArticles(_ context.Context, articles []vector.A
 		indexer.calls++
 		indexer.last = article
 	}
-	return errs, nil
+	return errs, 0, nil
 }
 
 func (indexer *fakeIndexer) DeleteArticles(_ context.Context, _ []uuid.UUID) error {
@@ -415,5 +430,17 @@ func TestWakeNeverBlocksWhenACycleIsAlreadyPending(t *testing.T) {
 	job.Wake()
 	if len(job.wake) != 1 {
 		t.Fatalf("wake buffer = %d, want a single absorbed signal", len(job.wake))
+	}
+}
+
+func TestFirstAttemptOnlyEmbedsChangedArticles(t *testing.T) {
+	a, b := uuid.New(), uuid.New()
+	repo := &fakeRepository{claimed: []models.ClaimedJob{{ID: uuid.New(), ArticleID: a, Attempts: 1}, {ID: uuid.New(), ArticleID: b, Attempts: 1}}, articles: map[uuid.UUID]models.Article{a: {ID: a}, b: {ID: b}}}
+	indexer := &fakeIndexer{currentID: a}
+	if err := newTestJob(repo, indexer).cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if indexer.calls != 1 || indexer.last.ID != b || len(repo.completed) != 2 {
+		t.Fatalf("calls %d, completed %v", indexer.calls, repo.completed)
 	}
 }

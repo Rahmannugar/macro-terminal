@@ -34,22 +34,24 @@ type Repository interface {
 }
 
 type Job struct {
-	Timeout    time.Duration
-	repository Repository
-	queue      *Queue
-	sender     *ResendSender
-	logger     *slog.Logger
-	wake       chan struct{}
+	EmailParallel int
+	Timeout       time.Duration
+	repository    Repository
+	queue         *Queue
+	sender        *ResendSender
+	logger        *slog.Logger
+	wake          chan struct{}
 }
 
 func NewJob(repository Repository, queue *Queue, sender *ResendSender, logger *slog.Logger) *Job {
 	return &Job{
-		Timeout:    config.DefaultWorker().EmailDeliveryTimeout,
-		repository: repository,
-		queue:      queue,
-		sender:     sender,
-		logger:     logger,
-		wake:       make(chan struct{}, 1),
+		EmailParallel: config.DefaultWorker().EmailParallel,
+		Timeout:       config.DefaultWorker().EmailDeliveryTimeout,
+		repository:    repository,
+		queue:         queue,
+		sender:        sender,
+		logger:        logger,
+		wake:          make(chan struct{}, 1),
 	}
 }
 
@@ -97,37 +99,35 @@ func (job *Job) cycle(ctx context.Context) error {
 	}
 	stats.reclaimed = reclaimed
 
-	var processErr error
-	for range batchSize {
-		claimed, err := job.repository.ClaimBatch(ctx, 1, job.Timeout)
-		if err != nil {
-			return errors.Join(processErr, err)
-		}
-		if len(claimed) == 0 {
-			break
-		}
-		work := claimed[0]
-		stats.claimed++
-		started := time.Now()
-		err = joblease.Run(ctx, job.Timeout, func(ctx context.Context) error {
-			return job.repository.Heartbeat(ctx, work)
-		}, func(ctx context.Context) error {
-			return job.process(ctx, work, &stats)
-		})
-		telemetry.Processed(ctx, "email_delivery", started, 1)
-		if err != nil {
-			job.logger.ErrorContext(ctx,
-				"Email delivery job handling failed",
-				"event", "emaildelivery.job_error",
-				"outbox_id", work.ID,
-				"error", err,
-			)
-			if ctx.Err() != nil {
-				return ctx.Err()
+	count, processErr := joblease.Drain(ctx, batchSize, job.EmailParallel,
+		func(ctx context.Context, n int32) ([]models.ClaimedJob, error) {
+			return job.repository.ClaimBatch(ctx, n, job.Timeout)
+		},
+		func(ctx context.Context, work models.ClaimedJob) (cycleStats, error) {
+			var item cycleStats
+			started := time.Now()
+			err := joblease.Run(ctx, job.Timeout, func(ctx context.Context) error {
+				return job.repository.Heartbeat(ctx, work)
+			}, func(ctx context.Context) error {
+				return job.process(ctx, work, &item)
+			})
+			telemetry.Processed(ctx, "email_delivery", started, 1)
+			if err != nil {
+				job.logger.ErrorContext(ctx,
+					"Email delivery job handling failed",
+					"event", "emaildelivery.job_error",
+					"outbox_id", work.ID,
+					"error", err,
+				)
 			}
-			processErr = errors.Join(processErr, err)
-		}
-	}
+			return item, err
+		}, func(item cycleStats) {
+			stats.delivered += item.delivered
+			stats.failedRetry += item.failedRetry
+			stats.failedFinal += item.failedFinal
+		})
+	stats.claimed = count
+
 	if stats.claimed > 0 || stats.reclaimed > 0 {
 		job.logCycle(ctx, stats)
 	}

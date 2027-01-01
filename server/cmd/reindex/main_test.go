@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/Rahmannugar/macro-terminal/server/internal/vector"
 	"github.com/google/uuid"
@@ -21,13 +22,13 @@ func (client *pageClient) CurrentArticleVectors(context.Context, []vector.Articl
 	return client.current, nil
 }
 
-func (client *pageClient) StoreArticles(_ context.Context, articles []vector.Article) ([]error, error) {
+func (client *pageClient) StoreArticles(_ context.Context, articles []vector.Article) ([]error, time.Duration, error) {
 	client.writes = append(client.writes, len(articles))
 	client.current[articles[0].ID] = true
 	if len(articles) > 1 {
-		return []error{nil, status.Error(codes.DeadlineExceeded, "write timed out")}, nil
+		return []error{nil, status.Error(codes.DeadlineExceeded, "write timed out")}, 0, nil
 	}
-	return []error{nil}, nil
+	return []error{nil}, 0, nil
 }
 
 func TestPageRetriesOnlyMissingVectors(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/circuitbreaker"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/telemetry"
 	"github.com/deven96/ahnlich/sdk/ahnlich-client-go/grpc/algorithm/algorithms"
 	dbquery "github.com/deven96/ahnlich/sdk/ahnlich-client-go/grpc/db/query"
 	dbserver "github.com/deven96/ahnlich/sdk/ahnlich-client-go/grpc/db/server"
@@ -71,7 +72,7 @@ func NewClient(addr, aiAddr string, circuit circuitbreaker.Controller) (Client, 
 }
 
 func (store *ahnlichStore) StoreArticle(ctx context.Context, article Article) error {
-	remaining, err := store.StoreArticles(ctx, []Article{article})
+	remaining, _, err := store.StoreArticles(ctx, []Article{article})
 	if err != nil {
 		return err
 	}
@@ -81,9 +82,9 @@ func (store *ahnlichStore) StoreArticle(ctx context.Context, article Article) er
 	return nil
 }
 
-func (store *ahnlichStore) StoreArticles(ctx context.Context, articles []Article) ([]error, error) {
+func (store *ahnlichStore) StoreArticles(ctx context.Context, articles []Article) ([]error, time.Duration, error) {
 	if len(articles) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 
 	inputs := make([]string, len(articles))
@@ -91,20 +92,25 @@ func (store *ahnlichStore) StoreArticles(ctx context.Context, articles []Article
 	for index, article := range articles {
 		inputs[index] = embedInput(article)
 	}
+	begin := time.Now()
 	vectors, err := store.embedder.EmbedBatch(ctx, inputs)
-	if err != nil {
-		return nil, err
-	}
 	embedded := time.Now()
+	inference := embedded.Sub(begin)
+	telemetry.VectorDuration(ctx, "index_embedding", inference, err)
+	if err != nil {
+		return nil, inference, err
+	}
 	chunkCtx, cancel := context.WithTimeout(ctx, requestWindow)
 	defer cancel()
 	if err = store.ensureStore(chunkCtx, uint32(len(vectors[0]))); err != nil {
-		return nil, err
+		telemetry.VectorDuration(ctx, "index_write", time.Since(embedded), err)
+		return nil, inference, err
 	}
 	errs := store.storeVectors(chunkCtx, articles, vectors, started)
+	telemetry.VectorDuration(ctx, "index_write", time.Since(embedded), errors.Join(errs...))
 	slog.InfoContext(ctx, "Embedding batch completed", "event", "embedding.batch_completed", "articles", len(articles), "duration_ms", time.Since(started).Milliseconds(),
-		"inference_ms", embedded.Sub(started).Milliseconds(), "database_ms", time.Since(embedded).Milliseconds())
-	return errs, nil
+		"inference_ms", inference.Milliseconds(), "database_ms", time.Since(embedded).Milliseconds())
+	return errs, inference, nil
 }
 
 func (store *ahnlichStore) HasCurrentVector(ctx context.Context, article Article) (bool, error) {
@@ -361,11 +367,15 @@ func articleIDsCondition(ids []uuid.UUID) *predicates.PredicateCondition {
 }
 
 func (store *ahnlichStore) SearchArticles(ctx context.Context, text string, limit int) ([]uuid.UUID, error) {
+	started := time.Now()
 	vector, err := store.embedder.Embed(ctx, text)
+	telemetry.VectorDuration(ctx, "search_embedding", time.Since(started), err)
 	if err != nil {
 		return nil, fmt.Errorf("embed search query: %w", err)
 	}
+	started = time.Now()
 	entries, err := store.closest(ctx, vector, limit)
+	telemetry.VectorDuration(ctx, "search_lookup", time.Since(started), err)
 	if err != nil {
 		return nil, err
 	}

@@ -70,6 +70,7 @@ type Fetcher struct {
 	// to reach loopback fixtures.
 	checkDestination func(host, port string) error
 
+	destinations    safehttp.DestinationSlots
 	spacingMu       sync.Mutex
 	lastHostRequest map[string]time.Time
 }
@@ -136,6 +137,11 @@ func (fetcher *Fetcher) fetch(ctx context.Context, configuration models.SourceCo
 	if err != nil {
 		return Result{}, err
 	}
+	release, err := fetcher.destinations.Acquire(fetchContext, strings.ToLower(request.URL.Hostname()), 2)
+	if err != nil {
+		return Result{}, err
+	}
+	defer release()
 	interval := configurationInterval(configuration.Config)
 
 	var lastErr error

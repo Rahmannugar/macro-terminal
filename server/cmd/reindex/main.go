@@ -190,7 +190,7 @@ func checkPage(ctx context.Context, client vector.Client, page []vector.Article,
 				return pending, nil
 			}
 			var failures []error
-			failures, err = client.StoreArticles(ctx, batch)
+			failures, _, err = client.StoreArticles(ctx, batch)
 			for _, failure := range failures {
 				if failure == nil {
 					continue

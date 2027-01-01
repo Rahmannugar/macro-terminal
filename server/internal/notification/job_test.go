@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ type failureRecord struct {
 }
 
 type fakeRepository struct {
+	mu            sync.Mutex
 	claimed       []models.ClaimedJob
 	claimCalls    int
 	subjects      map[uuid.UUID]models.Subject
@@ -71,16 +73,22 @@ func (repository *fakeRepository) ClaimBatch(_ context.Context, limit int32, _ t
 func (*fakeRepository) Heartbeat(context.Context, models.ClaimedJob) error { return nil }
 
 func (repository *fakeRepository) Fail(_ context.Context, work models.ClaimedJob, maxAttempts int32, cause string) error {
+	repository.mu.Lock()
+	defer repository.mu.Unlock()
 	repository.failures = append(repository.failures, failureRecord{id: work.ID, maxAttempts: maxAttempts, cause: cause})
 	return nil
 }
 
 func (repository *fakeRepository) FailPermanently(_ context.Context, work models.ClaimedJob, cause string) error {
+	repository.mu.Lock()
+	defer repository.mu.Unlock()
 	repository.permanents = append(repository.permanents, failureRecord{id: work.ID, cause: cause})
 	return nil
 }
 
 func (repository *fakeRepository) CommitFanOut(_ context.Context, work models.ClaimedJob) (models.FanOutResult, error) {
+	repository.mu.Lock()
+	defer repository.mu.Unlock()
 	if repository.subjectErr != nil {
 		return models.FanOutResult{}, repository.subjectErr
 	}
@@ -117,16 +125,22 @@ func (repository *fakeRepository) ClaimWebhookBatch(_ context.Context, limit int
 func (*fakeRepository) HeartbeatWebhook(context.Context, models.WebhookClaim) error { return nil }
 
 func (repository *fakeRepository) CompleteWebhookJob(_ context.Context, work models.WebhookClaim) error {
+	repository.mu.Lock()
+	defer repository.mu.Unlock()
 	repository.webhookCompleted = append(repository.webhookCompleted, work.ID)
 	return nil
 }
 
 func (repository *fakeRepository) FailWebhookJob(_ context.Context, work models.WebhookClaim, maxAttempts int32, cause string) error {
+	repository.mu.Lock()
+	defer repository.mu.Unlock()
 	repository.webhookFailures = append(repository.webhookFailures, failureRecord{id: work.ID, maxAttempts: maxAttempts, cause: cause})
 	return nil
 }
 
 func (repository *fakeRepository) FailWebhookJobPermanently(_ context.Context, work models.WebhookClaim, cause string) error {
+	repository.mu.Lock()
+	defer repository.mu.Unlock()
 	repository.webhookPermanents = append(repository.webhookPermanents, failureRecord{id: work.ID, cause: cause})
 	return nil
 }
@@ -522,5 +536,40 @@ func TestCycleSkipsWebhookPhaseWithoutCipher(t *testing.T) {
 
 	if repository.webhookClaimCalls != 0 {
 		t.Fatalf("webhook claim calls = %d, want 0 without a cipher", repository.webhookClaimCalls)
+	}
+}
+
+func TestConcurrentFanOutAndIndependentWebhookDeliveries(t *testing.T) {
+	var active, peak atomic.Int32
+	allStarted := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := active.Add(1)
+		defer active.Add(-1)
+		if n == 4 && peak.CompareAndSwap(0, n) {
+			close(allStarted)
+		}
+		select {
+		case <-allStarted:
+			w.WriteHeader(http.StatusOK)
+		case <-time.After(3 * time.Second):
+			w.WriteHeader(http.StatusGatewayTimeout)
+		}
+	}))
+	defer srv.Close()
+	cipher := testCipher(t)
+	repo := &fakeRepository{subjects: map[uuid.UUID]models.Subject{}, webhookDeliveries: map[uuid.UUID]models.WebhookDelivery{}}
+	for i := range 8 {
+		id := uuid.New()
+		repo.subjects[id] = models.Subject{}
+		repo.claimed = append(repo.claimed, models.ClaimedJob{ID: uuid.New(), SubjectID: id, SubjectType: subjectArticle, Attempts: 1})
+		repo.webhookClaimed = append(repo.webhookClaimed, models.WebhookClaim{ID: uuid.New(), NotificationID: id, Attempts: 1})
+		repo.webhookDeliveries[id] = webhookDeliveryFixture(t, cipher, fmt.Sprintf("%s/%d", srv.URL, i), webhook.ChannelSlack, id)
+	}
+	job := NewJob(repo, testLogger(), srv.Client(), cipher, "http://localhost:5173")
+	if err := job.cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(repo.completed) != 8 || len(repo.webhookCompleted) != 8 || peak.Load() != 4 {
+		t.Fatalf("completed %d sent %d peak %d", len(repo.completed), len(repo.webhookCompleted), peak.Load())
 	}
 }

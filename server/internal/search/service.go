@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Rahmannugar/macro-terminal/server/internal/articles/models"
+	"github.com/Rahmannugar/macro-terminal/server/internal/infra/telemetry"
 	"github.com/google/uuid"
 )
 
@@ -83,7 +85,9 @@ func (service *Service) Search(
 		pageEnd = len(ids)
 	}
 
+	started := time.Now()
 	hydrated, err := service.hydrator.GetArticlesByIDs(ctx, ids[offset:pageEnd])
+	telemetry.VectorDuration(ctx, "search_articles", time.Since(started), err)
 	if err != nil {
 		return nil, nil, fmt.Errorf("hydrate search results: %w", err)
 	}
