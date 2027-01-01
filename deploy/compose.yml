@@ -90,7 +90,7 @@ services:
     command: >
       "ahnlich-db run --host 0.0.0.0 --enable-persistence
       --persist-location /root/.ahnlich/data/db.dat
-      --persistence-interval 300"
+      --persistence-interval 300000"
     volumes:
       - ahnlich-db-data:/root/.ahnlich/data
     healthcheck:
