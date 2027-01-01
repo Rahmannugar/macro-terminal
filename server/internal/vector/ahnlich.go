@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"time"
 	"unicode/utf8"
@@ -196,6 +197,7 @@ func (store *ahnlichStore) writeVectorBatch(ctx context.Context, articles []Arti
 			continue
 		}
 		versions[i] = version
+		vectors[i] = articleVectorKey(article.ID, vectors[i])
 		writes = append(writes, &keyval.DbStoreEntry{
 			Key: &keyval.StoreKey{Key: vectors[i]},
 			Value: &keyval.StoreValue{Value: map[string]*metadata.MetadataValue{
@@ -218,6 +220,17 @@ func (store *ahnlichStore) writeVectorBatch(ctx context.Context, articles []Arti
 		}
 	}
 	return nil
+}
+
+// Ahnlich uses the vector itself as a unique key. Keep identical articles
+// separate by reserving one low mantissa bit per UUID bit in stored vectors.
+func articleVectorKey(id uuid.UUID, embedding []float32) []float32 {
+	key := slices.Clone(embedding)
+	for i := range min(len(key), len(id)*8) {
+		bit := uint32(id[i/8] >> (i % 8) & 1)
+		key[i] = math.Float32frombits(math.Float32bits(key[i])&^1 | bit)
+	}
+	return key
 }
 
 func vectorsByArticle(entries []*keyval.DbStoreEntry) map[string][]*keyval.DbStoreEntry {

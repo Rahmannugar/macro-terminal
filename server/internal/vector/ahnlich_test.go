@@ -3,6 +3,7 @@ package vector
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -132,5 +133,36 @@ func TestOversizedSimilarityLookupIsRejectedBeforeRPC(t *testing.T) {
 	store := &ahnlichStore{}
 	if _, err := store.closest(t.Context(), []float32{0.3}, 10000); err == nil {
 		t.Fatal("oversized similarity lookup was accepted")
+	}
+}
+
+func TestIdenticalEmbeddingsKeepSeparateArticleKeys(t *testing.T) {
+	embedding := make([]float32, articleDimensions)
+	for i := range embedding {
+		embedding[i] = float32(math.Cos(float64(i))) * 0.05
+	}
+	original := slices.Clone(embedding)
+	a, b := Article{ID: uuid.New()}, Article{}
+	b.ID = a.ID
+	b.ID[15] ^= 128
+	db := &testDB{}
+	store := &ahnlichStore{client: db}
+	errs := store.storeVectors(t.Context(), []Article{a, b}, [][]float32{embedding, embedding}, time.Now())
+	if errs[0] != nil || errs[1] != nil || len(db.inputs) != 2 {
+		t.Fatalf("write errors: %v", errs)
+	}
+	first, second := db.inputs[0].Key.Key, db.inputs[1].Key.Key
+	if slices.Equal(first, second) || !slices.Equal(original, embedding) || !slices.Equal(first, articleVectorKey(a.ID, original)) {
+		t.Fatal("article keys must be distinct, stable and leave model output untouched")
+	}
+	var dot, x, y float64
+	for i := range original {
+		v, w := float64(original[i]), float64(first[i])
+		dot += v * w
+		x += v * v
+		y += w * w
+	}
+	if cosine := dot / math.Sqrt(x*y); math.Abs(1-cosine) > 1e-12 {
+		t.Fatalf("cosine = %.16f", cosine)
 	}
 }
