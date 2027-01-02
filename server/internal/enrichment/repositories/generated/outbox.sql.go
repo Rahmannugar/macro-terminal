@@ -146,7 +146,7 @@ INSERT INTO outbox (id, type, payload)
 SELECT gen_random_uuid(),
        'article_enrichment',
        jsonb_build_object('article_id', article.id::text)
-FROM articles AS article
+FROM published_articles AS article
 WHERE NOT EXISTS (
         SELECT 1
         FROM article_enrichments AS enrichment
@@ -260,7 +260,7 @@ func (q *Queries) GetArticleEnrichment(ctx context.Context, articleID uuid.UUID)
 
 const getArticleForEnrichment = `-- name: GetArticleForEnrichment :one
 SELECT id, title, coalesce(content, '') AS content
-FROM articles
+FROM published_articles
 WHERE id = $1
 `
 
@@ -297,6 +297,18 @@ func (q *Queries) HeartbeatEnrichmentClaim(ctx context.Context, arg HeartbeatEnr
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const linkEnrichment = `-- name: LinkEnrichment :exec
+INSERT INTO article_context(article_id, entity_id, origin)
+SELECT a.article_id,e.id,'gemini'
+FROM article_enrichments a JOIN entities e ON (a.result->'entities') ? e.code
+WHERE a.article_id=$1 ON CONFLICT DO NOTHING
+`
+
+func (q *Queries) LinkEnrichment(ctx context.Context, articleID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, linkEnrichment, articleID)
+	return err
 }
 
 const reclaimStaleEnrichmentJobs = `-- name: ReclaimStaleEnrichmentJobs :execrows

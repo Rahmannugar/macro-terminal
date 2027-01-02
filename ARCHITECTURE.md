@@ -116,12 +116,12 @@ Background pipelines:
 | Pipeline | Cadence | What it does |
 |---|---|---|
 | Ingestion runner | per-source cadence (news 5m, central banks 15m, calendar/official 30m, market 1m) | Fetch → normalize → deduplicate → map → persist articles and calendar events; wake on configuration changes via PostgreSQL LISTEN/NOTIFY |
-| Enrichment cycle | 30s tick + outbox wake | Batch AI tagging of stored articles (entity/entity-pair/topic/person/institution lists, trimmed and validated) |
+| Enrichment cycle | 30s tick + outbox wake | Classify published articles against the registered entity codes |
 | Hydration cycle | 30s tick + outbox wake | Fetch the full article body for feed teasers (selector → Readability → generic container), store only when longer than what is already there |
-| Indexing cycle | 30s tick + outbox wake | Embed enriched articles with Ahnlich AI and store them in Ahnlich DB |
+| Indexing cycle | 30s tick + outbox wake | Embed published articles with Ahnlich AI and store them in Ahnlich DB |
 | Clustering cycle | 30s tick + outbox wake | Group semantically similar, date-adjacent articles into story clusters |
 | Notification fan-out | outbox wake | Turn followed-pair matches into per-user in-app notifications and Slack/Discord webhook deliveries |
-| Market backfill | on boot + every 5m | Fill missing candle history (up to five years) for tracked pairs |
+| Market backfill | on boot + every 5m | Recover missing candles within provider limits and observe Biquote sessions |
 | Retention | on boot + daily, with a 1m recovery poll | Remove expired articles and vectors, old outbox history, and old read notifications |
 | Live-feed publisher | after each persist pass | XADD a `feed` invalidation signal to Redis Streams for connected SSE clients |
 
@@ -148,7 +148,7 @@ Every package under `server/internal/` and what it owns:
 | `ai` | Gemini client for explanations and batch enrichment |
 | `enrichment` | Outbox pipeline that batch-tags articles with AI |
 | `vector` | Ahnlich clients for embedding, storing, and ranking article vectors |
-| `indexing` | Outbox pipeline that embeds enriched articles into the vector store |
+| `indexing` | Outbox pipeline that embeds published articles into the vector store |
 | `clustering` | Story-cluster pipeline and related-article queries |
 | `search` | Semantic search endpoint; keyset cursor over vector rank |
 | `market` | Candle storage, timeframe aggregation, provider backfill |
@@ -175,7 +175,7 @@ Every minute the queue monitor adds queued, processing, retrying, deferred and e
 4. Mapping runs a single immutable dictionary per pass (entities + knowledge terms + pairs; case-insensitive, word-boundary, longest-phrase-first). Mapped candidates are persisted; unmapped ones go to a queue without blocking the pass.
 5. The source results and the cadence checkpoint commit in one transaction. Only the current attempt can commit. A recovery claim keeps the run’s original dispatch time and can refetch if the results never committed. Persistence still uses existing record identities for deduplication. Ordinary provider and persistence failures follow the source’s next scheduled interval. Cache refreshes and feed signals run after commit.
 
-Calendar sources parse through the same normalize/deduplicate path, classify rows by indicator, and store events idempotently on `(source, indicator, scheduled_at)`; non-calendar rows (speeches, reports, holidays) flow to news only with a valid deep link.
+Calendar sources parse through the same normalize/deduplicate path, classify rows by indicator, and store events idempotently on `(source, indicator, scheduled_at)`; only explicit news rows with a unique article URL and separate publication timestamp enter the news pipeline. The worker skips future publication dates and can accept those articles on later fetches. A scheduled event alone never establishes publication. The published_articles view excludes future and withheld records from discovery and reader queries. Migration 030 withholds the scheduled Biquote BCB Focus Market Report dated January 4, 2027 while preserving the original record.
 
 ### Hydration
 
@@ -185,13 +185,17 @@ Hydration claims jobs as fetch slots free up. Each job uses the shared heartbeat
 
 ### Enrichment and indexing
 
-A stored article with no enrichment is discovered by the enrichment cycle, claimed with skip-locked semantics, and sent to Gemini in batches of up to ten. Only known entity codes are kept; every list is trimmed, deduplicated, and capped. AI never writes links or touches the unmapped queue.
+A stored article with no enrichment is discovered by the enrichment cycle, claimed with skip-locked semantics, and sent to Gemini in batches of up to ten. The prompt requests entity codes only. Its list is bounded to 1,024 bytes including separators. Explicit code mentions take priority in large catalogs. The worker validates the results against that list and stores up to ten codes per article. Legacy results can still supply topics and concepts to explanations. Explanations load up to 16 active dictionary labels of at most 128 bytes each.
+
+Direct vocabulary links in article_entities drive alerts. The feed also reads article_context. Explicit mappings and validated Gemini links take priority over generic language such as “inflation” that defaults to USD. Only the dictionary writes direct links. The unmapped queue still records missing direct links. Knowledge term periods use an inclusive start and exclusive end. Powell and Jerome Powell remain active. Latest orders matches chronologically. Relevant preserves vector order except that matching articles can move ahead by up to three nonmatches.
+
+A change in title or trimmed content invalidates old classifications, cluster membership and active claims. The worker refreshes enrichment and indexing independently. Existing attempts are fenced until their deadline. Clustering follows indexing. Related coverage limits both cluster members and semantic results to six months on either side of the article. Additional semantic matches need a score of at least 0.75.
 
 Enrichment runs up to two concurrent provider batches by default. Each batch has its own lease and deadlines. Hydration, enrichment, indexing, and clustering use PostgreSQL attempt IDs and execution deadlines. The worker heartbeats every 10 seconds to renew a 30-second lease. Deadlines default to two minutes and heartbeats leave them fixed. After either expiry and a 15-second grace period, a scheduler pass returns the work to the queue. A replacement checks the stored enrichment before calling the provider. The current claim must still own the job when it finalizes, and a new enrichment result and the outbox completion commit in the same transaction. The remaining job types use their existing recovery rules during the transition.
 
-Once enrichment is stored, indexing runs up to four concurrent batches of ten by default and writes BGE vectors to `articles_bge_base_en_v15`. Each record carries the article ID, publication time, attempt start time, and a fingerprint of the bounded embedding input and publication time. Each batch checks the latest stored vectors before inference, including on first attempts. Matching fingerprints and dimensions let the worker complete those jobs immediately. The writer stores the replacement before deleting the older versions it observed. Lookups prefer newer versions among returned entries and emit each article ID at most once. PostgreSQL fences job completion. An Ahnlich request already in flight can still leave a stale vector because the vector write and the outbox update use separate services.
+Indexing runs independently of Gemini with up to four concurrent batches of ten by default and writes BGE vectors to `articles_bge_base_en_v15`. Each record carries the article ID, publication time, attempt start time, and a fingerprint of the bounded embedding input and publication time. Each batch checks the latest stored vectors before inference, including on first attempts. Matching fingerprints and dimensions let the worker complete those jobs immediately. The writer stores the replacement before deleting the older versions it observed. Lookups prefer newer versions among returned entries and emit each article ID at most once. PostgreSQL fences job completion. An Ahnlich request already in flight can still leave a stale vector because the vector write and the outbox update use separate services.
 
-The `reindex --prepare-bge` operation fills the new store from retained enriched articles without changing job state. It includes articles whose completed index job has aged out. Preparation and read-only verification check current fingerprints in groups of up to 50 articles. Indexing looks up existing versions and writes new vectors in groups, then removes observed older versions. Preparation defaults to one page at a time and accepts `--prepare-parallel` from one to four. A transient RPC failure or dependency pause retries the current page up to eight attempts and rechecks stored fingerprints before embedding. Index-loss recovery (`task reindex`) reopens jobs for rebuilding.
+The `reindex --prepare-bge` operation fills the new store from retained published articles without changing job state. It includes articles whose completed index job has aged out. Preparation and read-only verification check current fingerprints in groups of up to 50 articles. Indexing looks up existing versions and writes new vectors in groups, then removes observed older versions. Preparation defaults to one page at a time and accepts `--prepare-parallel` from one to four. A transient RPC failure or dependency pause retries the current page up to eight attempts and rechecks stored fingerprints before embedding. Index-loss recovery (`task reindex`) reopens jobs for rebuilding.
 
 Clustering checks PostgreSQL membership before looking up neighbors. When it needs to write memberships, a short transaction locks the current outbox claim and the overlapping articles in UUID order, reads memberships again, and commits the cluster changes and completion together. If the claim expires before completion, the transaction rolls back.
 
@@ -223,7 +227,13 @@ After a persist pass that stored anything, the worker XADDs a `{"type":"feed"}` 
 
 ### Market data
 
-Candles are stored at `1min` and `1day` resolution from OANDA (FX, commodities, indices) and Binance (crypto). Larger timeframes (5min–4h, 1week, 1month) are aggregated server-side from stored candles in bounded windowed scans — no provider calls, no schema change. The backfill job scans for missing history on boot and every five minutes. It claims one window per source configuration with the shared heartbeat, lease and grace period and a configurable two-minute execution timeout. A replacement checks stored candles and empty-window records before fetching the saved bounds. It skips fully covered windows and keeps the request within the current lookback. The candle writes or empty-window record and the removal of the claim commit together. An ordinary provider failure leaves the gap eligible for the next scan.
+Candles are stored at `1min` and `1day` resolution from Biquote (FX, commodities, indices) and Binance (crypto). Larger timeframes (5min–4h, 1week, 1month) are aggregated server-side from stored candles in bounded windowed scans — no provider calls, no schema change. The backfill job scans for missing history on boot and every five minutes. It claims one window per source configuration with the shared heartbeat, lease and grace period and a configurable two-minute execution timeout. A replacement checks stored candles and empty-window records before fetching the saved bounds. It skips fully covered windows and keeps the request within the current lookback. Progress counts distinct additional timestamps inside the half-open window. Corrections to existing values can still be stored. Unchanged values avoid updates. Claim removal and progress tracking commit with the writes. Historical market_backfill_checks still apply.
+
+The worker sends one batched Biquote latest request per backfill pass for the configured symbols. A closed quote temporarily limits the scan to the last quoted bar. Consecutive closed observations with the same last quote at most seven minutes apart exclude complete intervening minutes. The first open observation clears the active state. Stored minute closures never exclude a daily bar. The only built-in exclusion is Saturday UTC for known Biquote FX minute feeds. A missing quote does not establish a closure.
+
+Biquote history requests use the most recent 300 minute bars or 500 daily bars. The scan starts at the later of the configured lookback, the local Nth bar and the earliest bar from a rolling snapshot taken in the last day. With insufficient local history or a gap wider than the provider window the worker requests the latest bars without historical dates. Binance retains the configured lookback and pages up to 1,000 bars. These limits do not remove stored candles.
+
+For both providers, a successful empty or duplicate-only result defers that exact gap with jitter around 5 minutes, 15 minutes, 1 hour, 4 hours and 12 hours. The sixth consecutive miss sets retry_at to PostgreSQL infinity. This means unavailable for automatic recovery, without asserting a market closure. Expired retries preserve window boundaries as gaps grow. A recovered timestamp clears the pending retry. Failed requests and malformed responses do not advance the miss count.
 
 ## Authentication and authorization
 

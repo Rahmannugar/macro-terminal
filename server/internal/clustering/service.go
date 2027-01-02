@@ -94,7 +94,7 @@ func (service *Service) Related(
 
 	members := make([]models.StoredArticle, 0, len(mates))
 	for _, id := range mates {
-		if article, ok := byID[id]; ok {
+		if article, ok := byID[id]; ok && nearby(self, article) {
 			members = append(members, article)
 		}
 	}
@@ -114,7 +114,7 @@ func (service *Service) Related(
 			continue
 		}
 		article, ok := byID[id]
-		if !ok {
+		if !ok || !nearby(self, article) {
 			continue
 		}
 		related = append(related, article)
@@ -148,6 +148,10 @@ func (service *Service) memberIDs(ctx context.Context, articleID uuid.UUID, limi
 	return ids, nil
 }
 
+func nearby(a, b models.StoredArticle) bool {
+	return a.PublishedAt != nil && b.PublishedAt != nil && withinWindow(*a.PublishedAt, *b.PublishedAt)
+}
+
 func (service *Service) neighborIDs(
 	ctx context.Context,
 	self models.StoredArticle,
@@ -166,7 +170,7 @@ func (service *Service) neighborIDs(
 	}
 	ids := make([]uuid.UUID, 0, len(neighbors))
 	for _, neighbor := range neighbors {
-		if neighbor.ID == self.ID || neighbor.Score < minSimilarity {
+		if neighbor.ID == self.ID || neighbor.Score < 0.75 {
 			continue
 		}
 		ids = append(ids, neighbor.ID)

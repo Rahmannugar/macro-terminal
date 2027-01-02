@@ -162,13 +162,13 @@ func checkBGE(ctx context.Context, cfg config.Config, repo *indexingrepositories
 	total, count := inspected.Load(), pending.Load()
 	reused := total - count
 	if verifyOnly {
-		slog.InfoContext(ctx, "Checked BGE vectors for enriched articles", "articles", total, "current", reused, "missing", count)
+		slog.InfoContext(ctx, "Checked BGE vectors for published articles", "articles", total, "current", reused, "missing", count)
 		if count > 0 {
-			return fmt.Errorf("%d retained enriched articles lack a current BGE vector", count)
+			return fmt.Errorf("%d retained published articles lack a current BGE vector", count)
 		}
 		return nil
 	}
-	slog.InfoContext(ctx, "Prepared BGE vectors for enriched articles", "articles", total, "indexed", count, "reused", reused)
+	slog.InfoContext(ctx, "Prepared BGE vectors for published articles", "articles", total, "indexed", count, "reused", reused)
 	return nil
 }
 

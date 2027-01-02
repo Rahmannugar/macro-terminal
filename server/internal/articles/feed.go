@@ -33,6 +33,7 @@ const (
 var ErrRelevanceUnavailable = errors.New("relevance feed unavailable")
 
 type FeedRepository interface {
+	MatchingFeedArticles(context.Context, []uuid.UUID, []uuid.UUID) ([]uuid.UUID, error)
 	RecentArticleIDsPage(
 		ctx context.Context,
 		entityIDs []uuid.UUID,
@@ -147,6 +148,15 @@ func (service *FeedService) relevanceFeed(
 	if len(ids) == 0 {
 		return []models.StoredArticle{}, nil, nil
 	}
+	entities := make([]uuid.UUID, 0, 2*len(pairs))
+	for _, pair := range pairs {
+		entities = append(entities, pair.BaseEntityID, pair.QuoteEntityID)
+	}
+	matched, err := service.articles.MatchingFeedArticles(ctx, ids, entities)
+	if err != nil {
+		return nil, nil, fmt.Errorf("match watch list: %w", err)
+	}
+	boostMatches(ids, matched)
 	if int32(len(ids)) > limit {
 		ids = ids[:limit]
 	}
@@ -165,6 +175,21 @@ func (service *FeedService) relevanceFeed(
 		}
 	}
 	return ordered, nil, nil
+}
+
+// A direct match can overtake up to three preceding nonmatches.
+func boostMatches(ids, matched []uuid.UUID) {
+	hits := make(map[uuid.UUID]bool, len(matched))
+	for _, id := range matched {
+		hits[id] = true
+	}
+	for i, id := range ids {
+		if hits[id] {
+			for j := i; j > 0 && j > i-3 && !hits[ids[j-1]]; j-- {
+				ids[j], ids[j-1] = ids[j-1], ids[j]
+			}
+		}
+	}
 }
 
 type feedResponse struct {

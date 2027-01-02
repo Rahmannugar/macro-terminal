@@ -815,8 +815,9 @@ func TestRunnerCalendarRoutesNonCalendarRowToNews(t *testing.T) {
 			Body: []byte(`[
 				{"time": "2026-10-04T14:00:00Z", "type": "indicator",
 				 "name": "CPI y/y", "sourceUrl": "https://example.com/cpi"},
-				{"time": "2026-10-04T15:00:00Z", "type": "speech",
-				 "name": "Fed Chair remarks", "sourceUrl": "https://example.com/remarks"}
+				{"time": "2026-10-04T15:00:00Z", "type": "news","publishedAt":"2026-09-29T15:00:00Z",
+                 "name": "Fed Chair remarks", "url": "https://example.com/remarks"},
+                {"time":"2026-10-04T15:00:00Z","type":"news","publishedAt":"2026-10-04T15:00:00Z","name":"Future report","url":"https://example.com/future"}
 			]`),
 		}},
 	}}
@@ -843,9 +844,9 @@ func TestRunnerCalendarRoutesNonCalendarRowToNews(t *testing.T) {
 	if articleBatches[0][0].Title != "Fed Chair remarks" {
 		t.Errorf("article title = %q, want Fed Chair remarks", articleBatches[0][0].Title)
 	}
-	wantPublished := time.Date(2026, 10, 4, 15, 0, 0, 0, time.UTC)
+	wantPublished := time.Date(2026, 9, 29, 15, 0, 0, 0, time.UTC)
 	if articleBatches[0][0].PublishedAt == nil || !articleBatches[0][0].PublishedAt.Equal(wantPublished) {
-		t.Errorf("article PublishedAt = %v, want the event time %v", articleBatches[0][0].PublishedAt, wantPublished)
+		t.Errorf("article PublishedAt = %v, want publication time %v", articleBatches[0][0].PublishedAt, wantPublished)
 	}
 }
 

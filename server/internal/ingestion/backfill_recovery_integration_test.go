@@ -166,7 +166,16 @@ func TestBackfillWindowRecovery(t *testing.T) {
 		t.Fatal("restart refetched a window the provider already marked empty")
 	}
 
-	exec("DELETE FROM market_backfill_checks WHERE entity_pair_id = $1", pairID)
+	repeat := newClaim()
+	claim(repeat, true)
+	if added, err := repository.CompleteBackfillWindow(ctx, repeat, []marketmodels.PersistCandle{candle(from)}, nil); err != nil || added != 0 {
+		t.Fatalf("boundary candle counted as progress: %d, %v", added, err)
+	}
+	var misses int
+	if err := pool.QueryRow(ctx, "SELECT misses FROM market_gap_retries WHERE entity_pair_id=$1 AND retry_at>now()+interval '10 minutes'", pairID).Scan(&misses); err != nil || misses != 2 {
+		t.Fatalf("retry count %d: %v", misses, err)
+	}
+
 	write := newClaim()
 	claim(write, true)
 	written, err := repository.CompleteBackfillWindow(ctx, write, []marketmodels.PersistCandle{
@@ -179,5 +188,61 @@ func TestBackfillWindowRecovery(t *testing.T) {
 	run()
 	if fetcher.fetchCount() != 1 {
 		t.Fatal("restart refetched a window with all expected candles")
+	}
+
+	// Recreate the job for each attempt to exercise durable retry state.
+	hideCandles()
+	fetcher = &fakeWindowFetcher{errs: []error{ErrMalformed}}
+	run()
+	var n int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM market_gap_retries WHERE entity_pair_id=$1", pairID).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("failed request recorded %d retries: %v", n, err)
+	}
+	fetcher = &fakeWindowFetcher{}
+	for i := 1; i <= 6; i++ {
+		fetcher.bodies = append(fetcher.bodies, []byte("[]"))
+		exec("UPDATE market_gap_retries SET retry_at=now()-interval '1 second' WHERE entity_pair_id=$1", pairID)
+		run()
+		var permanent bool
+		if err := pool.QueryRow(ctx, "SELECT misses,retry_at='infinity' FROM market_gap_retries WHERE entity_pair_id=$1", pairID).Scan(&misses, &permanent); err != nil || misses != i || permanent != (i == 6) {
+			t.Fatalf("attempt %d, misses %d, permanent %v: %v", i, misses, permanent, err)
+		}
+	}
+	run()
+	if fetcher.fetchCount() != 6 {
+		t.Fatalf("permanent gap fetched again: %d", fetcher.fetchCount())
+	}
+
+	// Exercise the rolling history boundary and observed closures separately.
+	floor, err := repository.BiquoteFloor(ctx, newClaim(), 299)
+	if err != nil || !floor.Equal(now.Add(-303*time.Minute)) {
+		t.Fatalf("rolling floor %v: %v", floor, err)
+	}
+	observe := func(minute int, closed bool) {
+		t.Helper()
+		quotes := map[uuid.UUID]time.Time{}
+		var open []uuid.UUID
+		if closed {
+			quotes[pairID] = now.Add(-time.Minute)
+		} else {
+			open = append(open, pairID)
+		}
+		if err := repository.ObserveBiquote(ctx, now.Add(time.Duration(minute)*time.Minute), quotes, open); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe(0, true)
+	observe(5, true)
+	observe(10, true)
+	observe(20, true)
+	observe(25, false)
+	observe(30, true)
+	check, err := repository.BackfillChecks(ctx, pairID, "1min", now, now.Add(time.Hour))
+	if err != nil || len(check) != 1 || !check[0].From.Equal(now.Add(time.Minute)) || !check[0].To.Equal(now.Add(10*time.Minute)) {
+		t.Fatalf("observed intervals %+v: %v", check, err)
+	}
+	check, err = repository.BackfillChecks(ctx, pairID, "1day", now, now.Add(time.Hour))
+	if err != nil || len(check) != 0 {
+		t.Fatalf("minute closure excluded daily candles: %+v %v", check, err)
 	}
 }

@@ -180,6 +180,9 @@ func (repository *OutboxRepository) CommitEnrichment(ctx context.Context, work m
 			return err
 		}
 		stored, err = store(ctx, queries, record)
+		if err == nil && stored {
+			err = queries.LinkEnrichment(ctx, work.ArticleID)
+		}
 		return err
 	})
 	if err != nil {

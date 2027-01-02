@@ -19,6 +19,8 @@ import (
 )
 
 type fakeBackfillStore struct {
+	closed   map[uuid.UUID]time.Time
+	floor    time.Time
 	mu       sync.Mutex
 	gaps     []marketmodels.TimeWindow
 	checks   []marketmodels.TimeWindow
@@ -53,14 +55,17 @@ func (store *fakeBackfillStore) CompleteBackfillWindow(
 }
 
 func (store *fakeBackfillStore) CandleGaps(
-	context.Context,
-	uuid.UUID,
-	string,
-	time.Time,
-	time.Time,
-	time.Duration,
+	_ context.Context, _ uuid.UUID, _ string, start, end time.Time, _ time.Duration,
 ) ([]marketmodels.TimeWindow, error) {
-	return store.gaps, nil
+	var gaps []marketmodels.TimeWindow
+	for _, g := range store.gaps {
+		g.From = laterTime(g.From, start)
+		g.To = earlierTime(g.To, end)
+		if g.From.Before(g.To) {
+			gaps = append(gaps, g)
+		}
+	}
+	return gaps, nil
 }
 
 func (store *fakeBackfillStore) BackfillChecks(
@@ -327,8 +332,8 @@ func TestWindowedConfigurationBiquoteRewritesToFromTo(t *testing.T) {
 		t.Fatalf("parse windowed url: %v", err)
 	}
 	query := target.Query()
-	if got := query.Get("limit"); got != strconv.Itoa(biquoteLimit) {
-		t.Errorf("limit = %s, want %d (the response ceiling)", got, biquoteLimit)
+	if got := query.Get("limit"); got != strconv.Itoa(biquoteMinuteBars) {
+		t.Errorf("limit = %s, want %d (the response ceiling)", got, biquoteMinuteBars)
 	}
 	if got := query.Get("from"); got != "2026-10-08T00:00:00Z" {
 		t.Errorf("from = %s, want RFC 3339", got)
@@ -420,4 +425,66 @@ func TestBackfillIndependentHosts(t *testing.T) {
 	}
 	close(f.release)
 	<-done
+}
+
+func TestOnlyKnownFXWeekendMinutesAreExcluded(t *testing.T) {
+	sat := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
+	bounds := marketmodels.TimeWindow{From: sat.Add(-time.Hour), To: sat.Add(25 * time.Hour)}
+	claim := marketmodels.BackfillClaim{Provider: "biquote", Symbol: "NZD/USD", Timeframe: "1min"}
+	got := fxClosures(claim, bounds)
+	if len(got) != 1 || !got[0].From.Equal(sat) || !got[0].To.Equal(sat.Add(24*time.Hour)) {
+		t.Fatal(got)
+	}
+	for _, other := range []marketmodels.BackfillClaim{
+		{Provider: "binance", Symbol: "BTC", Timeframe: "1min"},
+		{Provider: "biquote", Symbol: "NQ", Timeframe: "1min"},
+		{Provider: "biquote", Symbol: "NZD/USD", Timeframe: "1day"},
+	} {
+		if len(fxClosures(other, bounds)) != 0 {
+			t.Fatalf("unexpected exclusion for %s", other.Symbol)
+		}
+	}
+}
+
+func (store *fakeBackfillStore) ObserveBiquote(_ context.Context, _ time.Time, closed map[uuid.UUID]time.Time, _ []uuid.UUID) error {
+	store.closed = closed
+	return nil
+}
+func (store *fakeBackfillStore) BiquoteFloor(context.Context, marketmodels.BackfillClaim, int32) (time.Time, error) {
+	return store.floor, nil
+}
+
+func TestBiquoteBatchAndHistory(t *testing.T) {
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	config := binanceConfiguration(uuid.New())
+	config.SourceName = "Biquote"
+	config.Config = []byte(`{"url":"https://biquote.io/api/USTEC/ohlc?interval=1m&limit=6","candle":{"provider":"biquote","pair_symbol":"NQ","timeframe":"1min"}}`)
+	daily := config
+	daily.Config = bytes.ReplaceAll(bytes.ReplaceAll(config.Config, []byte("1min"), []byte("1day")), []byte("1m&"), []byte("1d&"))
+	other := config
+	other.Config = bytes.ReplaceAll(bytes.ReplaceAll(config.Config, []byte("USTEC"), []byte("EURUSD")), []byte("NQ"), []byte("EUR/USD"))
+	store := &fakeBackfillStore{gaps: []marketmodels.TimeWindow{{From: now.Add(-24 * time.Hour), To: now}}, floor: now.Add(-time.Hour)}
+	f := &fakeWindowFetcher{bodies: [][]byte{[]byte(`{"USTEC":{"symbol":"USTEC","marketState":"closed","lastQuoteAt":"2027-01-02T11:44:53Z"},"EURUSD":{"symbol":"EURUSD","marketState":"open"}}`), []byte(`{"bars":[]}`)}}
+	job := backfillJobFixture(nil, store, f, now)
+	id := uuid.New()
+	pairs := map[string]uuid.UUID{"NQ": id, "EUR/USD": uuid.New()}
+	closed := job.observeBiquote(t.Context(), []models.SourceConfigurationWithSource{config, daily, other}, pairs)
+	req := f.requestURL(t, 0)
+	if f.fetchCount() != 1 || req.Path != "/api/latest" || len(req.Query()["symbols"]) != 2 || len(store.closed) != 1 || closed[id].IsZero() {
+		t.Fatalf("unexpected request %v or closures %v", req, closed)
+	}
+	job.backfillConfiguration(t.Context(), config, pairs, closed, &backfillStats{})
+	q := f.requestURL(t, 1).Query()
+	if q.Get("from") != "2027-01-02T11:00:00Z" || q.Get("to") != "2027-01-02T11:45:00Z" || q.Get("limit") != "300" {
+		t.Fatal(q)
+	}
+	store.floor = time.Time{}
+	job.backfillConfiguration(t.Context(), daily, pairs, nil, &backfillStats{})
+	q = f.requestURL(t, 2).Query()
+	if q.Has("from") || q.Has("to") || q.Get("limit") != "500" {
+		t.Fatal(q)
+	}
+	if len(store.recorded) != 1 {
+		t.Fatal("invalid response counted as a miss")
+	}
 }

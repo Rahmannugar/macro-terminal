@@ -29,15 +29,14 @@ func TestIndexingOutboxLifecycle(t *testing.T) {
 		t.Fatalf("create source: %v", err)
 	}
 	enriched := seedArticle(t, pool, source.ID, "Fed holds rates steady", "https://example.test/a")
-	seedArticle(t, pool, source.ID, "ECB signals a cut", "https://example.test/b")
-	seedEnrichment(t, pool, enriched)
+	// The first article must be indexed even when Gemini has not run.
 
 	queued, err := repository.EnqueueMissingIndexJobs(t.Context(), 16)
 	if err != nil {
 		t.Fatalf("enqueue missing index jobs: %v", err)
 	}
 	if queued != 1 {
-		t.Fatalf("first enqueue = %d, want 1 (only the enriched article)", queued)
+		t.Fatalf("first enqueue = %d, want 1 (article without enrichment)", queued)
 	}
 	queued, err = repository.EnqueueMissingIndexJobs(t.Context(), 16)
 	if err != nil {

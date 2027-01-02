@@ -11,8 +11,8 @@ var ErrMissingKey = errors.New("no API key configured")
 
 type Enrichment struct {
 	Entities []string `json:"entities"`
-	Topics   []string `json:"topics"`
-	Concepts []string `json:"concepts"`
+	Topics   []string `json:"topics,omitempty"`
+	Concepts []string `json:"concepts,omitempty"`
 }
 
 type EnrichInput struct {

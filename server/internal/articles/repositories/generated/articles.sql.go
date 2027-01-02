@@ -14,7 +14,7 @@ import (
 
 const getArticlesByIDs = `-- name: GetArticlesByIDs :many
 SELECT a.id, a.source_id, s.name AS source_name, a.title, a.content, a.url, a.image_url, a.published_at
-FROM articles AS a
+FROM published_articles AS a
 JOIN sources AS s ON s.id = a.source_id
 WHERE a.id = ANY($1::uuid[])
 `
@@ -61,8 +61,8 @@ func (q *Queries) GetArticlesByIDs(ctx context.Context, ids []uuid.UUID) ([]GetA
 
 const getRecentArticleIDsByEntities = `-- name: GetRecentArticleIDsByEntities :many
 SELECT DISTINCT a.id, a.published_at
-FROM articles AS a
-JOIN article_entities AS link ON link.article_id = a.id
+FROM published_articles AS a
+JOIN feed_entities AS link ON link.article_id = a.id
 WHERE link.entity_id = ANY($2::uuid[])
 ORDER BY a.published_at DESC NULLS LAST, a.id
 LIMIT $1
@@ -100,8 +100,8 @@ func (q *Queries) GetRecentArticleIDsByEntities(ctx context.Context, arg GetRece
 
 const getRecentArticleIDsByEntitiesPage = `-- name: GetRecentArticleIDsByEntitiesPage :many
 SELECT DISTINCT a.id, COALESCE(a.published_at, a.created_at) AS sort_at
-FROM articles AS a
-JOIN article_entities AS link ON link.article_id = a.id
+FROM published_articles AS a
+JOIN feed_entities AS link ON link.article_id = a.id
 WHERE link.entity_id = ANY($1::uuid[])
   AND (
     $2::timestamptz IS NULL
@@ -153,7 +153,7 @@ func (q *Queries) GetRecentArticleIDsByEntitiesPage(ctx context.Context, arg Get
 
 const getRecentArticleIDsPage = `-- name: GetRecentArticleIDsPage :many
 SELECT id, COALESCE(published_at, created_at) AS sort_at
-FROM articles
+FROM published_articles
 WHERE (
     $1::timestamptz IS NULL
     OR (COALESCE(published_at, created_at), id) < (
@@ -196,6 +196,36 @@ func (q *Queries) GetRecentArticleIDsPage(ctx context.Context, arg GetRecentArti
 	return items, nil
 }
 
+const matchingFeedArticles = `-- name: MatchingFeedArticles :many
+SELECT DISTINCT article_id FROM feed_entities
+WHERE article_id=ANY($1::uuid[]) AND entity_id=ANY($2::uuid[])
+`
+
+type MatchingFeedArticlesParams struct {
+	Articles []uuid.UUID
+	Entities []uuid.UUID
+}
+
+func (q *Queries) MatchingFeedArticles(ctx context.Context, arg MatchingFeedArticlesParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, matchingFeedArticles, arg.Articles, arg.Entities)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var article_id uuid.UUID
+		if err := rows.Scan(&article_id); err != nil {
+			return nil, err
+		}
+		items = append(items, article_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const resolveUnmappedArticle = `-- name: ResolveUnmappedArticle :execrows
 DELETE FROM unmapped_articles
 WHERE article_id = $1
@@ -210,12 +240,28 @@ func (q *Queries) ResolveUnmappedArticle(ctx context.Context, articleID uuid.UUI
 	return result.RowsAffected(), nil
 }
 
+const storeFallback = `-- name: StoreFallback :exec
+INSERT INTO article_context(article_id, entity_id, origin)
+VALUES ($1,$2,'fallback') ON CONFLICT DO NOTHING
+`
+
+type StoreFallbackParams struct {
+	ArticleID uuid.UUID
+	EntityID  uuid.UUID
+}
+
+func (q *Queries) StoreFallback(ctx context.Context, arg StoreFallbackParams) error {
+	_, err := q.db.Exec(ctx, storeFallback, arg.ArticleID, arg.EntityID)
+	return err
+}
+
 const upsertArticle = `-- name: UpsertArticle :one
 INSERT INTO articles (id, source_id, title, content, url, published_at, image_url)
 VALUES ($1, $2, $3, $4, $5, $6, $7)
 ON CONFLICT (source_id, url) DO UPDATE
 SET title = EXCLUDED.title,
     content = CASE
+                  WHEN length(articles.content)>=500 AND length(EXCLUDED.content)<500 THEN articles.content
                   WHEN EXCLUDED.content IS NULL OR btrim(EXCLUDED.content) = '' THEN articles.content
                   ELSE EXCLUDED.content
         END,

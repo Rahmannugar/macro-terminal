@@ -747,8 +747,9 @@ func (runner *Runner) storeCandidates(
 	}
 
 	entries := make([]articlemodels.PersistEntry, 0, len(candidates))
-	cutoff := runner.now().AddDate(0, 0, -runner.articleDays)
-	var expired int
+	now := runner.now()
+	cutoff := now.AddDate(0, 0, -runner.articleDays)
+	var expired, future int
 	var outcomes []mapping.Outcome
 	var unmappedTitles []string
 	if dictionary != nil {
@@ -756,6 +757,10 @@ func (runner *Runner) storeCandidates(
 		unmappedTitles = make([]string, 0, mappingLogTitleLimit)
 	}
 	for _, candidate := range candidates {
+		if candidate.PublishedAt.After(now) {
+			future++
+			continue
+		}
 		if !candidate.PublishedAt.IsZero() && candidate.PublishedAt.Before(cutoff) {
 			expired++
 			continue
@@ -774,6 +779,7 @@ func (runner *Runner) storeCandidates(
 		if dictionary != nil {
 			outcome := dictionary.Map(candidate.Title, candidate.Content)
 			outcomes = append(outcomes, outcome)
+			entry.FallbackIDs = outcome.FallbackIDs
 			if outcome.Mapped() {
 				entry.EntityIDs = outcome.EntityIDs
 			} else {
@@ -784,6 +790,9 @@ func (runner *Runner) storeCandidates(
 			}
 		}
 		entries = append(entries, entry)
+	}
+	if future > 0 {
+		runner.logger.InfoContext(ctx, "Future articles skipped", "event", "ingestion.articles.future_skipped", "source", configuration.SourceName, "count", future)
 	}
 	if expired > 0 {
 		runner.logger.InfoContext(ctx, "Expired articles skipped",

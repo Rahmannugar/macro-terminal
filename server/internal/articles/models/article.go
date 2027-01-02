@@ -26,6 +26,7 @@ type Article struct {
 // stay empty when no dictionary was available, in which case only the
 // article row is stored.
 type PersistEntry struct {
+	FallbackIDs   []uuid.UUID
 	SourceID      uuid.UUID
 	Title         string
 	Content       string

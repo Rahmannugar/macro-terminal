@@ -106,15 +106,8 @@ func TestCalendarEventsParsesBiquoteShape(t *testing.T) {
 	assertFloat(t, "Consensus", events[0].Consensus, 0.3)
 	assertFloat(t, "Previous", events[0].Previous, 0.2)
 
-	if stats.NewsRows != 1 || stats.NewsSkipped != 0 {
-		t.Errorf("news stats = %d/%d, want 1/0", stats.NewsRows, stats.NewsSkipped)
-	}
-	if len(news) != 1 || news[0].Title != "Fed Chair Powell remarks" {
-		t.Fatalf("news = %+v, want Powell speech", news)
-	}
-	wantPublished := time.Date(2026, 10, 4, 14, 0, 0, 0, time.UTC)
-	if !news[0].Published.Equal(wantPublished) {
-		t.Errorf("news Published = %v, want the row's scheduled time %v", news[0].Published, wantPublished)
+	if len(news) != 0 || stats.NewsSkipped != 1 {
+		t.Fatalf("scheduled speech reached news: %+v %+v", news, stats)
 	}
 }
 

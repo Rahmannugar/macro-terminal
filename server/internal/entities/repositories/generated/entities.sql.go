@@ -144,8 +144,8 @@ func (q *Queries) CreateKnowledgeTerm(ctx context.Context, arg CreateKnowledgeTe
 }
 
 const getEntitiesForArticle = `-- name: GetEntitiesForArticle :many
-SELECT e.id, e.code, e.name, e.type, e.created_at, e.updated_at
-FROM article_entities AS link
+SELECT DISTINCT e.id, e.code, e.name, e.type, e.created_at, e.updated_at
+FROM feed_entities AS link
 JOIN entities AS e ON e.id = link.entity_id
 WHERE link.article_id = $1
 ORDER BY e.code
@@ -429,6 +429,11 @@ const listEntityKnowledgeTerms = `-- name: ListEntityKnowledgeTerms :many
 SELECT id, name, type, entity_id, indicator_id, created_at, updated_at
 FROM knowledge_terms
 WHERE entity_id IS NOT NULL
+  AND NOT EXISTS (
+    SELECT FROM knowledge_term_periods p
+    WHERE p.name=knowledge_terms.name AND p.type=knowledge_terms.type
+      AND (current_date < p.active_from OR current_date >= p.inactive_from)
+  )
 ORDER BY name, type
 `
 
@@ -781,7 +786,9 @@ const listKnowledgeTermsForEntities = `-- name: ListKnowledgeTermsForEntities :m
 SELECT id, name, type, entity_id, indicator_id, created_at, updated_at
 FROM knowledge_terms
 WHERE entity_id = ANY($1::uuid[])
-ORDER BY name, type
+  AND NOT EXISTS (SELECT FROM knowledge_term_periods p WHERE p.name=knowledge_terms.name AND p.type=knowledge_terms.type
+    AND (current_date < p.active_from OR current_date >= p.inactive_from))
+ORDER BY name, type LIMIT 16
 `
 
 func (q *Queries) ListKnowledgeTermsForEntities(ctx context.Context, ids []uuid.UUID) ([]KnowledgeTerm, error) {

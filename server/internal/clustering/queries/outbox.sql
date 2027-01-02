@@ -3,7 +3,7 @@ INSERT INTO outbox (id, type, payload)
 SELECT gen_random_uuid(),
        'article_cluster',
        jsonb_build_object('article_id', article.id::text)
-FROM articles AS article
+FROM published_articles AS article
 WHERE EXISTS (
         SELECT 1
         FROM outbox AS indexed
@@ -127,5 +127,5 @@ FOR UPDATE;
 
 -- name: GetArticleForClustering :one
 SELECT id, title, coalesce(content, '') AS content, published_at
-FROM articles
+FROM published_articles
 WHERE id = $1;

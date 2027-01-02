@@ -35,9 +35,12 @@ type TimeWindow struct {
 }
 
 type BackfillClaim struct {
-	ConfigurationID uuid.UUID
-	EntityPairID    uuid.UUID
-	Timeframe       string
-	Window          TimeWindow
-	AttemptID       uuid.UUID
+	SnapshotStart    time.Time
+	Provider, Symbol string
+	Snapshot         bool
+	ConfigurationID  uuid.UUID
+	EntityPairID     uuid.UUID
+	Timeframe        string
+	Window           TimeWindow
+	AttemptID        uuid.UUID
 }

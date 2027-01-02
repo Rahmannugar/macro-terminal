@@ -313,7 +313,14 @@ func articleTitles(articles []articlemodels.StoredArticle) []string {
 func termLabels(terms []entitymodels.KnowledgeTerm) []string {
 	labels := make([]string, 0, len(terms))
 	for _, term := range terms {
-		labels = append(labels, term.Name+" ("+term.Type+")")
+		label := term.Name + " (" + term.Type + ")"
+		if len(label) > 128 {
+			continue
+		}
+		labels = append(labels, label)
+		if len(labels) >= 16 {
+			break
+		}
 	}
 	return labels
 }

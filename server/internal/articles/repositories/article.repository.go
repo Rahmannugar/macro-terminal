@@ -86,6 +86,11 @@ func (repository *ArticleRepository) PersistArticlesInTx(
 			return stats, fmt.Errorf("upsert article: %w", err)
 		}
 		storedIDs = append(storedIDs, article.ID)
+		for _, id := range entry.FallbackIDs {
+			if err := queries.StoreFallback(ctx, articledb.StoreFallbackParams{ArticleID: article.ID, EntityID: id}); err != nil {
+				return stats, fmt.Errorf("store article fallback: %w", err)
+			}
+		}
 
 		switch {
 		case len(entry.EntityIDs) > 0:
@@ -156,6 +161,9 @@ func (repository *ArticleRepository) GetArticlesByIDs(ctx context.Context, ids [
 		if ok {
 			var stored models.StoredArticle
 			if err := json.Unmarshal(raw, &stored); err == nil {
+				if stored.PublishedAt != nil && stored.PublishedAt.After(time.Now()) {
+					continue
+				}
 				articles[id] = stored
 				continue
 			}
@@ -226,6 +234,10 @@ func storedArticleFromRow(row articledb.GetArticlesByIDsRow) models.StoredArticl
 		ImageURL:    row.ImageUrl,
 		PublishedAt: publishedAt,
 	}
+}
+
+func (repository *ArticleRepository) MatchingFeedArticles(ctx context.Context, ids, entities []uuid.UUID) ([]uuid.UUID, error) {
+	return repository.queries.MatchingFeedArticles(ctx, articledb.MatchingFeedArticlesParams{Articles: ids, Entities: entities})
 }
 
 func uniqueIDs(ids []uuid.UUID) []uuid.UUID {

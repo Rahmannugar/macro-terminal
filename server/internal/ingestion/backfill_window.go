@@ -12,7 +12,6 @@ import (
 	marketmodels "github.com/Rahmannugar/macro-terminal/server/internal/market/models"
 	"github.com/Rahmannugar/macro-terminal/server/internal/normalization"
 	"github.com/Rahmannugar/macro-terminal/server/internal/sources/models"
-	"github.com/google/uuid"
 )
 
 func (job *BackfillJob) runWindow(
@@ -42,22 +41,26 @@ func (job *BackfillJob) runWindow(
 		var due bool
 		if withinHorizon {
 			var err error
-			_, due, err = job.uncoveredWindow(ctx, claim, bounds, interval)
+			bounds, due, err = job.uncoveredWindow(ctx, claim, bounds, interval)
 			if err != nil {
 				return err
 			}
 		}
 		if due {
-			result, fetchErr = job.fetchBackfillWindow(ctx, configuration, metadata, claim.EntityPairID, bounds)
+			result, fetchErr = job.fetchBackfillWindow(ctx, configuration, metadata, claim, bounds)
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		var emptyWindow *marketmodels.TimeWindow
+		claim.SnapshotStart = result.snapshotStart
 		if due && fetchErr == nil && len(result.candles) == 0 {
 			emptyWindow = &bounds
 		}
 		var err error
+		if due {
+			claim.Window = bounds
+		}
 		filled, err = job.candles.CompleteBackfillWindow(ctx, claim, result.candles, emptyWindow)
 		completed = err == nil
 		reconciled = completed && !due
@@ -97,6 +100,12 @@ func (job *BackfillJob) runWindow(
 	telemetry.Transition(ctx, stage, "done", 1)
 	stats.windows++
 	stats.candles += filled
+	if filled == 0 {
+		telemetry.Transition(ctx, stage, "no_progress", 1)
+		job.logger.InfoContext(ctx, "Candle window returned no new timestamps", "event", "ingestion.backfill.no_progress", "pair_symbol", metadata.PairSymbol, "timeframe", metadata.Timeframe, "returned", len(result.candles))
+	} else {
+		telemetry.Transition(ctx, stage, "recovered", filled)
+	}
 	if len(result.candles) == 0 {
 		stats.empty++
 		job.logger.InfoContext(ctx, "Backfill window empty",
@@ -147,15 +156,20 @@ func (job *BackfillJob) logWindowError(ctx context.Context, configuration models
 }
 
 type backfillResult struct {
+	snapshotStart               time.Time
 	candles                     []marketmodels.PersistCandle
 	malformed, attempts, status int
 }
 
 func (job *BackfillJob) fetchBackfillWindow(
 	ctx context.Context, configuration models.SourceConfigurationWithSource, metadata *candleMetadata,
-	pairID uuid.UUID, window marketmodels.TimeWindow,
+	claim marketmodels.BackfillClaim, window marketmodels.TimeWindow,
 ) (backfillResult, error) {
-	windowed, err := windowedConfiguration(configuration, metadata.Provider, window.From, window.To)
+	from := window.From
+	if claim.Snapshot {
+		from = time.Time{}
+	}
+	windowed, err := windowedConfiguration(configuration, metadata.Provider, from, window.To)
 	if err != nil {
 		return backfillResult{}, fmt.Errorf("configure backfill request: %w", err)
 	}
@@ -168,20 +182,31 @@ func (job *BackfillJob) fetchBackfillWindow(
 		return backfillResult{}, fmt.Errorf("parse backfill response: %w", err)
 	}
 
+	if batch.Malformed > 0 {
+		return backfillResult{}, ErrMalformed
+	}
+	now := job.now()
+	var first time.Time
 	entries := make([]marketmodels.PersistCandle, 0, len(batch.Candles))
 	for _, candle := range batch.Candles {
+		if claim.Snapshot && candle.Timestamp.Before(now) && (first.IsZero() || candle.Timestamp.Before(first)) {
+			first = candle.Timestamp
+		}
+		if candle.Timestamp.Before(window.From) || !candle.Timestamp.Before(window.To) {
+			continue
+		}
 		id, err := ids.New()
 		if err != nil {
 			return backfillResult{}, fmt.Errorf("generate backfill candle ID: %w", err)
 		}
 		entries = append(entries, marketmodels.PersistCandle{
-			ID: id, SourceID: configuration.SourceID, EntityPairID: pairID,
+			ID: id, SourceID: configuration.SourceID, EntityPairID: claim.EntityPairID,
 			Timeframe: metadata.Timeframe, Timestamp: candle.Timestamp,
 			Open: candle.Open, High: candle.High, Low: candle.Low, Close: candle.Close,
 		})
 	}
 	return backfillResult{
-		candles: entries, malformed: batch.Malformed, attempts: result.Attempts, status: result.StatusCode,
+		snapshotStart: first, candles: entries, malformed: batch.Malformed, attempts: result.Attempts, status: result.StatusCode,
 	}, nil
 }
 

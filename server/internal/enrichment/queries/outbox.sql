@@ -3,7 +3,7 @@ INSERT INTO outbox (id, type, payload)
 SELECT gen_random_uuid(),
        'article_enrichment',
        jsonb_build_object('article_id', article.id::text)
-FROM articles AS article
+FROM published_articles AS article
 WHERE NOT EXISTS (
         SELECT 1
         FROM article_enrichments AS enrichment
@@ -103,8 +103,14 @@ RETURNING status;
 
 -- name: GetArticleForEnrichment :one
 SELECT id, title, coalesce(content, '') AS content
-FROM articles
+FROM published_articles
 WHERE id = $1;
+
+-- name: LinkEnrichment :exec
+INSERT INTO article_context(article_id, entity_id, origin)
+SELECT a.article_id,e.id,'gemini'
+FROM article_enrichments a JOIN entities e ON (a.result->'entities') ? e.code
+WHERE a.article_id=$1 ON CONFLICT DO NOTHING;
 
 -- name: StoreArticleEnrichment :execrows
 INSERT INTO article_enrichments (id, article_id, model, result)

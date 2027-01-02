@@ -81,3 +81,16 @@ func TestCandlesRejectsUnusableBodies(t *testing.T) {
 		t.Error("binance: error = nil, want decode failure")
 	}
 }
+
+func TestEmptyCandleHistoryRequiresAnArray(t *testing.T) {
+	for provider, empty := range map[string]string{"binance": "[]", "biquote": `{"bars":[]}`} {
+		for _, invalid := range []string{"null", "{}", `{"bars":null}`} {
+			if _, err := Candles(provider, []byte(invalid)); err == nil {
+				t.Errorf("%s accepted %s", provider, invalid)
+			}
+		}
+		if _, err := Candles(provider, []byte(empty)); err != nil {
+			t.Error(err)
+		}
+	}
+}

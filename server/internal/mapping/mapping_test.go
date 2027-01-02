@@ -51,12 +51,13 @@ func testDictionary() Dictionary {
 
 func TestDictionaryMap(t *testing.T) {
 	tests := []struct {
-		name       string
-		title      string
-		content    string
-		wantCodes  []string
-		wantPairs  []string
-		wantMapped bool
+		name         string
+		title        string
+		content      string
+		wantCodes    []string
+		wantPairs    []string
+		wantMapped   bool
+		wantFallback bool
 	}{
 		{
 			name:       "institution term maps its entity and every pair it touches",
@@ -123,28 +124,22 @@ func TestDictionaryMap(t *testing.T) {
 			wantMapped: false,
 		},
 		{
-			name:       "seeded plural form matches",
-			title:      "The first rate cut is priced in",
-			content:    "Futures now imply two moves this year.",
-			wantCodes:  []string{"USD"},
-			wantPairs:  []string{"BTC", "EUR/USD", "GBP/USD", "XAU"},
-			wantMapped: true,
+			name:         "seeded plural form matches",
+			title:        "The first rate cut is priced in",
+			content:      "Futures now imply two moves this year.",
+			wantFallback: true,
 		},
 		{
-			name:       "hyphenated phrase matches its spaced form",
-			title:      "The rate-cut cycle begins",
-			content:    "Traders priced two moves this year.",
-			wantCodes:  []string{"USD"},
-			wantPairs:  []string{"BTC", "EUR/USD", "GBP/USD", "XAU"},
-			wantMapped: true,
+			name:         "hyphenated phrase matches its spaced form",
+			title:        "The rate-cut cycle begins",
+			content:      "Traders priced two moves this year.",
+			wantFallback: true,
 		},
 		{
-			name:       "whitespace runs collapse before matching",
-			title:      "",
-			content:    "Policymakers delivered a rate  cut.",
-			wantCodes:  []string{"USD"},
-			wantPairs:  []string{"BTC", "EUR/USD", "GBP/USD", "XAU"},
-			wantMapped: true,
+			name:         "whitespace runs collapse before matching",
+			title:        "",
+			content:      "Policymakers delivered a rate  cut.",
+			wantFallback: true,
 		},
 		{
 			name:       "curly apostrophes do not block an abbreviation",
@@ -193,6 +188,9 @@ func TestDictionaryMap(t *testing.T) {
 			dictionary := testDictionary()
 			outcome := dictionary.Map(test.title, test.content)
 
+			if test.wantFallback && (len(outcome.FallbackIDs) != 1 || outcome.FallbackIDs[0] != usdID) {
+				t.Fatal("expected a USD fallback")
+			}
 			if outcome.Mapped() != test.wantMapped {
 				t.Fatalf("Mapped() = %v, want %v (codes %v)", outcome.Mapped(), test.wantMapped, outcome.EntityCodes)
 			}
@@ -516,5 +514,12 @@ func BenchmarkDictionaryBuild10k(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		Build(entities, terms, pairs, nil, nil)
+	}
+}
+
+func TestExplicitCurrencyWinsOverGenericRateCut(t *testing.T) {
+	result := testDictionary().Map("Bank of England signals a rate cut", "")
+	if len(result.FallbackIDs) != 0 || len(result.EntityIDs) != 1 || result.EntityIDs[0] != gbpID {
+		t.Fatal(result)
 	}
 }

@@ -67,6 +67,10 @@ type fakeFeedRepo struct {
 	gotEntityIDs []uuid.UUID
 }
 
+func (fake *fakeFeedRepo) MatchingFeedArticles(context.Context, []uuid.UUID, []uuid.UUID) ([]uuid.UUID, error) {
+	return nil, nil
+}
+
 func (fake *fakeFeedRepo) RecentArticleIDsPage(_ context.Context, entityIDs []uuid.UUID, _ *paging.Cursor, _ int32) ([]models.RecentArticleRef, *paging.Cursor, error) {
 	fake.gotEntityIDs = entityIDs
 	return fake.refs, fake.next, nil
@@ -316,5 +320,14 @@ func TestFeedRejectsBadSort(t *testing.T) {
 	recorder := performFeed(router, "/api/v1/articles?sort=bogus")
 	if recorder.Code != http.StatusBadRequest || decodeFailure(t, recorder).Error.Code != "invalid_sort" {
 		t.Errorf("sort=bogus → status/code = %d/%q, want 400 invalid_sort", recorder.Code, decodeFailure(t, recorder).Error.Code)
+	}
+}
+
+func TestRelevantFeedBoostIsBounded(t *testing.T) {
+	ids := []uuid.UUID{uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()}
+	first, last, previous := ids[0], ids[5], ids[1]
+	boostMatches(ids, []uuid.UUID{last})
+	if ids[0] != first || ids[1] != previous || ids[2] != last {
+		t.Fatal(ids)
 	}
 }

@@ -364,3 +364,18 @@ func (repository *fakeRepository) Defer(_ context.Context, work models.ClaimedJo
 	repository.deferred = append(repository.deferred, failureRecord{id: work.ID, cause: cause})
 	return nil
 }
+
+func TestBoundedCodesPreferExplicitMention(t *testing.T) {
+	var codes []string
+	for i := range 500 {
+		codes = append(codes, fmt.Sprintf("CODE%d", i))
+	}
+	list, known := boundedCodes([]ai.EnrichInput{{Title: "Moves in CODE499."}}, codes, nil)
+	size := 0
+	for _, code := range list {
+		size += len(code) + 2
+	}
+	if len(list) == 0 || list[0] != "CODE499" || size > 1024 || len(list) != len(known) {
+		t.Fatalf("shortlist = %d entries, %d bytes", len(list), size)
+	}
+}

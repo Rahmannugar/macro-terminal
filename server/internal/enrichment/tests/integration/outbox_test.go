@@ -12,6 +12,7 @@ import (
 	"github.com/Rahmannugar/macro-terminal/server/internal/common/ids"
 	"github.com/Rahmannugar/macro-terminal/server/internal/enrichment/models"
 	"github.com/Rahmannugar/macro-terminal/server/internal/enrichment/repositories"
+	entityrepos "github.com/Rahmannugar/macro-terminal/server/internal/entities/repositories"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/cache"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/database/testdb"
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
@@ -450,5 +451,100 @@ func TestEnrichmentCacheWriteThrough(t *testing.T) {
 	}
 	if raw, err := server.Get(cache.ArticleEnrichmentKey(articleID)); err != nil || !json.Valid([]byte(raw)) {
 		t.Fatalf("cache after replay = (%q, %v), want the untouched record", raw, err)
+	}
+}
+
+func TestFeedContextAndArticleRefresh(t *testing.T) {
+	ctx := t.Context()
+	pool := testdb.OpenMigratedDatabase(t)
+	repo := repositories.NewOutboxRepository(pool, nil)
+	source, err := sourcerepositories.NewSourceRepository(pool).UpsertSource(ctx, sourcemodels.Source{ID: testID(t), Name: "Context", Type: "news"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := seedArticle(t, pool, source.ID, "Inflation report", "https://example.test/context")
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("INSERT INTO entities(id,code,name,type) VALUES(gen_random_uuid(),'USD','Dollar','currency'),(gen_random_uuid(),'JPY','Yen','currency') ON CONFLICT DO NOTHING")
+	exec("INSERT INTO article_context SELECT $1,id,'fallback' FROM entities WHERE code='USD'", id)
+	check := func(want string) {
+		t.Helper()
+		var code string
+		var alerts int
+		err := pool.QueryRow(ctx, `SELECT coalesce(string_agg(e.code,','),''),(SELECT count(*) FROM article_entities WHERE article_id=$1) FROM feed_entities f JOIN entities e ON f.entity_id=e.id WHERE f.article_id=$1`, id).Scan(&code, &alerts)
+		if err != nil || code != want || alerts != 0 {
+			t.Fatalf("feed=%s alerts=%d err=%v want %s", code, alerts, err, want)
+		}
+	}
+	check("USD")
+	if _, err := repo.EnqueueMissingArticles(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := repo.ClaimBatch(ctx, 1, time.Minute)
+	if err != nil || len(rows) != 1 {
+		t.Fatal(rows, err)
+	}
+	if ok, err := repo.CommitEnrichment(ctx, rows[0], "test", json.RawMessage(`{"entities":["JPY","UNKNOWN"]}`)); err != nil || !ok {
+		t.Fatal(err)
+	}
+	check("JPY")
+	exec("UPDATE articles SET content=content WHERE id=$1", id)
+	check("JPY")
+	exec("UPDATE articles SET content='Longer revised content' WHERE id=$1", id)
+	check("USD")
+	rows, err = repo.ClaimBatch(ctx, 1, time.Minute)
+	if err != nil || len(rows) != 1 {
+		t.Fatal(rows, err)
+	}
+	exec("UPDATE articles SET title='Updated title' WHERE id=$1", id)
+	if _, err := repo.CommitEnrichment(ctx, rows[0], "stale", json.RawMessage(`{"entities":["JPY"]}`)); !errors.Is(err, joblease.ErrLost) {
+		t.Fatal(err)
+	}
+	check("USD")
+}
+
+func TestPublicationAndDictionaryPeriods(t *testing.T) {
+	ctx := t.Context()
+	pool := testdb.OpenMigratedDatabase(t)
+	source, err := sourcerepositories.NewSourceRepository(pool).UpsertSource(ctx, sourcemodels.Source{ID: testID(t), Name: "Calendar source", Type: "news"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := seedArticle(t, pool, source.ID, "Scheduled report", "https://example.test/report")
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	visible := func(want bool) {
+		t.Helper()
+		var got bool
+		if err := pool.QueryRow(ctx, "SELECT EXISTS(SELECT FROM published_articles WHERE id=$1)", id).Scan(&got); err != nil || got != want {
+			t.Fatalf("visible=%v, want %v, err=%v", got, want, err)
+		}
+	}
+	exec("UPDATE articles SET published_at=now()+interval '1 day' WHERE id=$1", id)
+	visible(false)
+	exec("UPDATE articles SET published_at=now()-interval '1 day' WHERE id=$1", id)
+	visible(true)
+	exec("INSERT INTO withheld_articles VALUES($1,'scheduled event')", id)
+	visible(false)
+	exec("INSERT INTO entities(id,code,name,type) VALUES(gen_random_uuid(),'USTEST','Test Currency','currency')")
+	exec("INSERT INTO knowledge_terms(id,name,type,entity_id) SELECT gen_random_uuid(),n,'person',id FROM entities CROSS JOIN unnest(ARRAY['Powell','Jerome Powell','Yellen','Janet Yellen']) n WHERE code='USTEST'")
+	terms, err := entityrepos.NewEntityRepository(pool).ListEntityKnowledgeTerms(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, term := range terms {
+		seen[term.Name] = true
+	}
+	if !seen["Powell"] || !seen["Jerome Powell"] || seen["Yellen"] || seen["Janet Yellen"] {
+		t.Fatal(seen)
 	}
 }

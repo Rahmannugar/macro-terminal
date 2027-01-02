@@ -143,6 +143,7 @@ func Build(
 }
 
 type Outcome struct {
+	FallbackIDs []uuid.UUID
 	EntityIDs   []uuid.UUID
 	EntityCodes []string
 	PairSymbols []string
@@ -269,12 +270,17 @@ func (dictionary Dictionary) Map(title, content string) Outcome {
 	var outcome Outcome
 	var taken []span
 	matched := map[uuid.UUID]bool{}
+	fallback := map[uuid.UUID]bool{}
 	for _, candidatePhrase := range dictionary.phrases {
 		start, end, ok := findPhrase(text, candidatePhrase.text, taken)
 		if !ok {
 			continue
 		}
 		taken = append(taken, span{start: start, end: end})
+		if contextualPhrase(candidatePhrase.text) {
+			fallback[candidatePhrase.entityID] = true
+			continue
+		}
 		if matched[candidatePhrase.entityID] {
 			continue
 		}
@@ -285,6 +291,11 @@ func (dictionary Dictionary) Map(title, content string) Outcome {
 		}
 	}
 
+	if len(matched) == 0 {
+		for id := range fallback {
+			outcome.FallbackIDs = append(outcome.FallbackIDs, id)
+		}
+	}
 	for _, dictionaryPair := range dictionary.pairs {
 		if matched[dictionaryPair.baseID] || matched[dictionaryPair.quoteID] {
 			outcome.PairSymbols = append(outcome.PairSymbols, dictionaryPair.symbol)
@@ -297,6 +308,15 @@ func (dictionary Dictionary) Map(title, content string) Outcome {
 		return outcome.EntityIDs[i].String() < outcome.EntityIDs[j].String()
 	})
 	return outcome
+}
+
+// Generic market language can suggest a default but cannot justify an alert.
+func contextualPhrase(s string) bool {
+	switch s {
+	case "inflation", "inflation rate", "recession", "recessions", "rate cut", "rate cuts", "rate hike", "rate hikes", "hawkish", "dovish", "retail sales", "unemployment rate", "soft landing", "soft landings", "hard landing", "hard landings", "trade balance", "quantitative tightening", "qt", "taper", "tapering", "cpi", "core cpi", "consumer price index", "ppi", "producer price index", "payrolls", "jobs report", "jobs reports", "dollar", "dollars", "treasury", "mpc", "carry trade", "carry trades", "wall street", "nasdaq", "cable", "fibre", "buck", "bucks":
+		return true
+	}
+	return false
 }
 
 // normalize lowercases, turns dash variants into spaces, and collapses

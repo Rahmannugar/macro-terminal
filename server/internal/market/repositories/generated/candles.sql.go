@@ -13,12 +13,26 @@ import (
 )
 
 const backfillChecks = `-- name: BackfillChecks :many
-SELECT checked_from, checked_to
+SELECT market_backfill_checks.checked_from, market_backfill_checks.checked_to
 FROM market_backfill_checks
-WHERE entity_pair_id = $1
-  AND timeframe = $2
-  AND checked_to > $3
-  AND checked_from < $4
+WHERE market_backfill_checks.entity_pair_id = $1
+  AND market_backfill_checks.timeframe = $2
+  AND market_backfill_checks.checked_to > $3
+  AND market_backfill_checks.checked_from < $4
+UNION ALL
+SELECT market_gap_retries.checked_from,
+       CASE WHEN retry_at>now() THEN market_gap_retries.checked_to ELSE market_gap_retries.checked_from END
+FROM market_gap_retries
+WHERE market_gap_retries.entity_pair_id=$1 AND market_gap_retries.timeframe=$2
+ AND market_gap_retries.checked_to>$3 AND market_gap_retries.checked_from<$4
+UNION ALL
+SELECT market_gap_retries.checked_to,market_gap_retries.checked_to FROM market_gap_retries
+WHERE market_gap_retries.entity_pair_id=$1 AND market_gap_retries.timeframe=$2
+ AND market_gap_retries.checked_to>$3 AND market_gap_retries.checked_to<$4
+ AND market_gap_retries.retry_at<=now()
+UNION ALL
+SELECT market_closures.closed_from,market_closures.closed_to FROM market_closures
+WHERE (market_closures.source <> 'biquote.latest' OR $2='1min') AND market_closures.entity_pair_id=$1 AND market_closures.closed_to>$3 AND market_closures.closed_from<$4
 ORDER BY checked_from
 `
 
@@ -34,6 +48,7 @@ type BackfillChecksRow struct {
 	CheckedTo   pgtype.Timestamptz
 }
 
+// Expired retries split a growing gap at its original edges without excluding it.
 func (q *Queries) BackfillChecks(ctx context.Context, arg BackfillChecksParams) ([]BackfillChecksRow, error) {
 	rows, err := q.db.Query(ctx, backfillChecks,
 		arg.EntityPairID,
@@ -59,6 +74,35 @@ func (q *Queries) BackfillChecks(ctx context.Context, arg BackfillChecksParams) 
 	return items, nil
 }
 
+const biquoteFloor = `-- name: BiquoteFloor :one
+SELECT greatest(
+    (SELECT DISTINCT timestamp FROM market_candles
+     WHERE entity_pair_id=$1 AND timeframe=$2
+     ORDER BY timestamp DESC LIMIT 1 OFFSET $3::int),
+    (SELECT first_bar FROM biquote_history
+     WHERE configuration_id=$4 AND checked_at>now()-interval '1 day')
+)::timestamptz AS first_bar
+`
+
+type BiquoteFloorParams struct {
+	Pair      uuid.UUID
+	Frame     string
+	BarOffset int32
+	Config    uuid.UUID
+}
+
+func (q *Queries) BiquoteFloor(ctx context.Context, arg BiquoteFloorParams) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, biquoteFloor,
+		arg.Pair,
+		arg.Frame,
+		arg.BarOffset,
+		arg.Config,
+	)
+	var first_bar pgtype.Timestamptz
+	err := row.Scan(&first_bar)
+	return first_bar, err
+}
+
 const candleGaps = `-- name: CandleGaps :many
 WITH series AS (
   SELECT timestamp
@@ -73,7 +117,7 @@ gaps AS (
     $3::timestamptz AS gap_start,
     min(timestamp) AS gap_end
   FROM series
-  HAVING min(timestamp) > $3
+  HAVING min(timestamp) >= $3
       + $5::double precision * interval '1 second'
   UNION ALL
   SELECT
@@ -140,6 +184,80 @@ func (q *Queries) CandleGaps(ctx context.Context, arg CandleGapsParams) ([]Candl
 		return nil, err
 	}
 	return items, nil
+}
+
+const countWindowBars = `-- name: CountWindowBars :one
+SELECT count(DISTINCT timestamp) FROM market_candles
+WHERE entity_pair_id=$1 AND timeframe=$2
+  AND timestamp>=$3 AND timestamp<$4
+`
+
+type CountWindowBarsParams struct {
+	Pair    uuid.UUID
+	Frame   string
+	StartAt pgtype.Timestamptz
+	EndAt   pgtype.Timestamptz
+}
+
+func (q *Queries) CountWindowBars(ctx context.Context, arg CountWindowBarsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countWindowBars,
+		arg.Pair,
+		arg.Frame,
+		arg.StartAt,
+		arg.EndAt,
+	)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const delayGap = `-- name: DelayGap :exec
+INSERT INTO market_gap_retries AS r(entity_pair_id,timeframe,checked_from,checked_to,retry_at)
+VALUES($1,$2,$3,$4,
+    now()+interval '5 minutes'*(1+random()*0.2))
+ON CONFLICT (entity_pair_id,timeframe,checked_from,checked_to) DO UPDATE
+SET misses=least(r.misses+1,6),
+    retry_at=CASE WHEN r.misses>=5 THEN 'infinity'::timestamptz
+                  ELSE now()+interval '1 minute'*(ARRAY[15,60,240,720])[r.misses]*(0.9+random()*0.2) END
+`
+
+type DelayGapParams struct {
+	Pair    uuid.UUID
+	Frame   string
+	StartAt pgtype.Timestamptz
+	EndAt   pgtype.Timestamptz
+}
+
+func (q *Queries) DelayGap(ctx context.Context, arg DelayGapParams) error {
+	_, err := q.db.Exec(ctx, delayGap,
+		arg.Pair,
+		arg.Frame,
+		arg.StartAt,
+		arg.EndAt,
+	)
+	return err
+}
+
+const forgetGap = `-- name: ForgetGap :exec
+DELETE FROM market_gap_retries WHERE entity_pair_id=$1 AND timeframe=$2
+ AND misses<6 AND checked_from = $3 AND checked_to = $4
+`
+
+type ForgetGapParams struct {
+	Pair    uuid.UUID
+	Frame   string
+	StartAt pgtype.Timestamptz
+	EndAt   pgtype.Timestamptz
+}
+
+func (q *Queries) ForgetGap(ctx context.Context, arg ForgetGapParams) error {
+	_, err := q.db.Exec(ctx, forgetGap,
+		arg.Pair,
+		arg.Frame,
+		arg.StartAt,
+		arg.EndAt,
+	)
+	return err
 }
 
 const listCandlesPage = `-- name: ListCandlesPage :many
@@ -283,6 +401,48 @@ func (q *Queries) ListCandlesWindow(ctx context.Context, arg ListCandlesWindowPa
 	return items, nil
 }
 
+const observeBiquote = `-- name: ObserveBiquote :exec
+WITH incoming AS (
+    SELECT unnest($1::uuid[]) AS pair,
+           unnest($2::timestamptz[]) AS quote
+), reopened AS (
+    DELETE FROM biquote_closed_quotes WHERE entity_pair_id=ANY($3::uuid[])
+), observations AS (
+    INSERT INTO biquote_closed_quotes AS previous(entity_pair_id,last_quote,first_seen,last_seen)
+    SELECT pair,quote,$4::timestamptz,$4 FROM incoming
+    ON CONFLICT (entity_pair_id) DO UPDATE SET
+        first_seen=CASE WHEN previous.last_quote=excluded.last_quote
+                         AND excluded.last_seen-previous.last_seen<=interval '7 minutes'
+                        THEN previous.first_seen ELSE excluded.first_seen END,
+        last_quote=excluded.last_quote, last_seen=excluded.last_seen
+    WHERE previous.last_seen<excluded.last_seen
+    RETURNING entity_pair_id,first_seen,last_seen
+)
+INSERT INTO market_closures(entity_pair_id,closed_from,closed_to,source)
+SELECT entity_pair_id,date_trunc('minute',first_seen)+interval '1 minute',
+       date_trunc('minute',last_seen),'biquote.latest'
+FROM observations WHERE date_trunc('minute',last_seen)>date_trunc('minute',first_seen)+interval '1 minute'
+ON CONFLICT (entity_pair_id,closed_from) WHERE source='biquote.latest'
+DO UPDATE SET closed_to=greatest(market_closures.closed_to,excluded.closed_to)
+`
+
+type ObserveBiquoteParams struct {
+	Pairs     []uuid.UUID
+	Quotes    []pgtype.Timestamptz
+	OpenPairs []uuid.UUID
+	Observed  pgtype.Timestamptz
+}
+
+func (q *Queries) ObserveBiquote(ctx context.Context, arg ObserveBiquoteParams) error {
+	_, err := q.db.Exec(ctx, observeBiquote,
+		arg.Pairs,
+		arg.Quotes,
+		arg.OpenPairs,
+		arg.Observed,
+	)
+	return err
+}
+
 const recordBackfillCheck = `-- name: RecordBackfillCheck :exec
 INSERT INTO market_backfill_checks (id, entity_pair_id, timeframe, checked_from, checked_to)
 VALUES ($1, $2, $3, $4, $5)
@@ -307,6 +467,21 @@ func (q *Queries) RecordBackfillCheck(ctx context.Context, arg RecordBackfillChe
 	return err
 }
 
+const saveBiquoteFloor = `-- name: SaveBiquoteFloor :exec
+INSERT INTO biquote_history(configuration_id, first_bar) VALUES ($1,$2)
+ON CONFLICT (configuration_id) DO UPDATE SET first_bar=excluded.first_bar, checked_at=now()
+`
+
+type SaveBiquoteFloorParams struct {
+	ConfigurationID uuid.UUID
+	FirstBar        pgtype.Timestamptz
+}
+
+func (q *Queries) SaveBiquoteFloor(ctx context.Context, arg SaveBiquoteFloorParams) error {
+	_, err := q.db.Exec(ctx, saveBiquoteFloor, arg.ConfigurationID, arg.FirstBar)
+	return err
+}
+
 const upsertCandle = `-- name: UpsertCandle :exec
 INSERT INTO market_candles (id, source_id, entity_pair_id, timeframe, timestamp, open, high, low, close)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -315,6 +490,8 @@ SET open = EXCLUDED.open,
     high = EXCLUDED.high,
     low = EXCLUDED.low,
     close = EXCLUDED.close
+WHERE (market_candles.open,market_candles.high,market_candles.low,market_candles.close)
+IS DISTINCT FROM (EXCLUDED.open,EXCLUDED.high,EXCLUDED.low,EXCLUDED.close)
 `
 
 type UpsertCandleParams struct {

@@ -227,7 +227,7 @@ func (client *geminiClient) buildRequest(input EnrichInput) generateRequest {
 	prompt := fmt.Sprintf(
 		"Classify the following financial news article.\n\nTitle: %s\n\nContent: %s\n\n"+
 			"Return entities only from this list of known asset and institution codes: %s\n"+
-			"List the entity codes the article is actually about, its topics, and its key concepts.",
+			"List the entity codes the article directly concerns. Use economic context to identify currencies. Do not infer USD from generic language alone. Return an empty list when uncertain.",
 		input.Title, input.Content, strings.Join(input.EntityCodes, ", "),
 	)
 	return generateRequest{
@@ -246,10 +246,8 @@ func enrichmentSchema() *schema {
 		Type: "object",
 		Properties: map[string]schema{
 			"entities": stringArray,
-			"topics":   stringArray,
-			"concepts": stringArray,
 		},
-		Required: []string{"entities", "topics", "concepts"},
+		Required: []string{"entities"},
 	}
 }
 
@@ -262,7 +260,7 @@ func (client *geminiClient) buildBatchRequest(input BatchEnrichInput) generateRe
 	for i, article := range input.Articles {
 		fmt.Fprintf(&builder, "Article %d:\nTitle: %s\nContent: %s\n\n", i+1, article.Title, article.Content)
 	}
-	builder.WriteString("For each article, list the entity codes the article is actually about, its topics, and its key concepts. Return results in the same order as the articles.")
+	builder.WriteString("For each article, list the entity codes the article directly concerns. Use economic context to identify currencies. Do not infer USD from generic language alone. Return an empty list when uncertain. Return results in the same order as the articles.")
 	return generateRequest{
 		Contents: []content{{Parts: []part{{Text: builder.String()}}}},
 		GenerationConfig: generationConfig{
@@ -279,10 +277,8 @@ func batchEnrichmentSchema() *schema {
 		Type: "object",
 		Properties: map[string]schema{
 			"entities": stringArray,
-			"topics":   stringArray,
-			"concepts": stringArray,
 		},
-		Required: []string{"entities", "topics", "concepts"},
+		Required: []string{"entities"},
 	}
 	return &schema{
 		Type: "object",

@@ -2,6 +2,7 @@ package normalization
 
 import (
 	"encoding/json"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -93,10 +94,21 @@ func CalendarEvents(body []byte) ([]CalendarEvent, []FeedItem, CalendarStats) {
 			continue
 		}
 		if rowIsNonCalendar(row) {
+			// A schedule and a source link do not establish publication.
+			if !strings.EqualFold(textValue(row["type"]), "news") {
+				stats.NewsSkipped++
+				continue
+			}
+			published, err := time.Parse(time.RFC3339, textValue(row["publishedAt"]))
+			target, parseErr := url.Parse(strings.TrimSpace(textValue(row["url"])))
+			if err != nil || parseErr != nil || target.Host == "" || strings.Trim(target.Path, "/") == "" {
+				stats.NewsSkipped++
+				continue
+			}
 			newsRows = append(newsRows, calendarNewsRow{
 				title:     event.Name,
 				url:       strings.TrimSpace(textValue(rowValue(row, "url", "sourceUrl"))),
-				published: event.ScheduledAt,
+				published: published,
 			})
 			continue
 		}
@@ -116,8 +128,7 @@ func CalendarEvents(body []byte) ([]CalendarEvent, []FeedItem, CalendarStats) {
 			stats.NewsSkipped++
 			continue
 		}
-		// The row's scheduled time is the event's real date; without it the
-		// article would rank in the feed by ingestion time instead.
+
 		news = append(news, FeedItem{Title: row.title, URL: row.url, Published: row.published})
 		stats.NewsRows++
 	}

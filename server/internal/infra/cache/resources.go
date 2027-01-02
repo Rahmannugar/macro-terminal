@@ -35,7 +35,7 @@ func NewJSONStoreWithTTL(client *redis.Client, ttl time.Duration) *JSONStore {
 }
 
 func ArticleKey(id uuid.UUID) string {
-	return resourcePrefix + "article:" + id.String()
+	return resourcePrefix + "article:v2:" + id.String()
 }
 
 func ArticleEnrichmentKey(id uuid.UUID) string {

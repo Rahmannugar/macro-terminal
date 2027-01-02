@@ -9,6 +9,7 @@ import (
 	"github.com/Rahmannugar/macro-terminal/server/internal/infra/joblease"
 	"github.com/Rahmannugar/macro-terminal/server/internal/market/models"
 	marketdb "github.com/Rahmannugar/macro-terminal/server/internal/market/repositories/generated"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -76,14 +77,38 @@ func (repository *CandleRepository) CompleteBackfillWindow(
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 
-	count, err := repository.UpsertCandlesInTx(ctx, tx, candles)
-	if err != nil {
-		return 0, err
-	}
 	queries := repository.queries.WithTx(tx)
-	if emptyWindow != nil {
-		if err := recordBackfillCheck(ctx, queries, claim.EntityPairID, claim.Timeframe, *emptyWindow); err != nil {
+	var count int64
+	if emptyWindow != nil || len(candles) > 0 {
+		window := claim.Window
+		if emptyWindow != nil {
+			window = *emptyWindow
+		}
+		params := marketdb.CountWindowBarsParams{Pair: claim.EntityPairID, Frame: claim.Timeframe, StartAt: pgtype.Timestamptz{Time: window.From, Valid: true}, EndAt: pgtype.Timestamptz{Time: window.To, Valid: true}}
+		before, err := queries.CountWindowBars(ctx, params)
+		if err != nil {
+			return 0, fmt.Errorf("count existing candles: %w", err)
+		}
+		if _, err = repository.UpsertCandlesInTx(ctx, tx, candles); err != nil {
 			return 0, err
+		}
+		after, err := queries.CountWindowBars(ctx, params)
+		if err != nil {
+			return 0, fmt.Errorf("count recovered candles: %w", err)
+		}
+		count = after - before
+		if count <= 0 {
+			err = queries.DelayGap(ctx, marketdb.DelayGapParams(params))
+		} else {
+			err = queries.ForgetGap(ctx, marketdb.ForgetGapParams(params))
+		}
+		if err != nil {
+			return 0, fmt.Errorf("record candle progress: %w", err)
+		}
+	}
+	if !claim.SnapshotStart.IsZero() {
+		if err := queries.SaveBiquoteFloor(ctx, marketdb.SaveBiquoteFloorParams{ConfigurationID: claim.ConfigurationID, FirstBar: pgtype.Timestamptz{Time: claim.SnapshotStart, Valid: true}}); err != nil {
+			return 0, fmt.Errorf("save Biquote history start: %w", err)
 		}
 	}
 	rows, err := queries.CompleteBackfillWindow(ctx, marketdb.CompleteBackfillWindowParams{
@@ -104,4 +129,24 @@ func (repository *CandleRepository) CompleteBackfillWindow(
 
 func backfillInterval(duration time.Duration) pgtype.Interval {
 	return pgtype.Interval{Microseconds: duration.Microseconds(), Valid: true}
+}
+
+func (repository *CandleRepository) BiquoteFloor(ctx context.Context, claim models.BackfillClaim, offset int32) (time.Time, error) {
+	row, err := repository.queries.BiquoteFloor(ctx, marketdb.BiquoteFloorParams{Pair: claim.EntityPairID, Config: claim.ConfigurationID, Frame: claim.Timeframe, BarOffset: offset})
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read Biquote history start: %w", err)
+	}
+	return row.Time, nil
+}
+
+func (repository *CandleRepository) ObserveBiquote(ctx context.Context, observed time.Time, closed map[uuid.UUID]time.Time, open []uuid.UUID) error {
+	params := marketdb.ObserveBiquoteParams{Observed: pgtype.Timestamptz{Time: observed, Valid: true}, OpenPairs: open}
+	for id, quote := range closed {
+		params.Pairs = append(params.Pairs, id)
+		params.Quotes = append(params.Quotes, pgtype.Timestamptz{Time: quote, Valid: true})
+	}
+	if err := repository.queries.ObserveBiquote(ctx, params); err != nil {
+		return fmt.Errorf("record Biquote observations: %w", err)
+	}
+	return nil
 }

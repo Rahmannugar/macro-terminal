@@ -5,7 +5,7 @@ INSERT INTO outbox (id, type, payload)
 SELECT gen_random_uuid(),
        'asset_notification',
        jsonb_build_object('subject_type', 'article', 'subject_id', article.id::text)
-FROM articles AS article
+FROM published_articles AS article
 WHERE EXISTS (
         SELECT 1
         FROM article_entities AS link
@@ -136,7 +136,7 @@ FOR UPDATE;
 
 -- name: GetNotificationSubjectForArticle :one
 SELECT id, title
-FROM articles
+FROM published_articles
 WHERE id = $1;
 
 -- name: GetNotificationSubjectForCalendarEvent :one

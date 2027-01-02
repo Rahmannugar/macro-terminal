@@ -52,6 +52,9 @@ func biquoteCandles(body []byte) (CandleBatch, error) {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return CandleBatch{}, fmt.Errorf("decode biquote candles: %w", err)
 	}
+	if payload.Bars == nil {
+		return CandleBatch{}, fmt.Errorf("missing Biquote bars")
+	}
 	batch := CandleBatch{Candles: make([]Candle, 0, len(payload.Bars))}
 	for _, bar := range payload.Bars {
 		timestamp, err := time.Parse(time.RFC3339Nano, bar.OpenTime)
@@ -75,6 +78,9 @@ func binanceCandles(body []byte) (CandleBatch, error) {
 	var rows [][]any
 	if err := decoder.Decode(&rows); err != nil {
 		return CandleBatch{}, fmt.Errorf("decode binance candles: %w", err)
+	}
+	if rows == nil {
+		return CandleBatch{}, fmt.Errorf("missing Binance rows")
 	}
 	batch := CandleBatch{Candles: make([]Candle, 0, len(rows))}
 	for _, row := range rows {

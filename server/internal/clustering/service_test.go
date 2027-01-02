@@ -62,8 +62,8 @@ func TestRelatedOrdersClusterMatesFirstAndDeduplicates(t *testing.T) {
 		&fakeClusterReader{mates: map[uuid.UUID][]uuid.UUID{self: {self, older, newer}}},
 		&fakeSearcher{neighbors: []vector.Neighbor{
 			{ID: newer, Score: 0.95, PublishedAt: &recent},
-			{ID: semantic, Score: 0.7, PublishedAt: &past},
-			{ID: outside, Score: 0.5, PublishedAt: &past},
+			{ID: semantic, Score: 0.8, PublishedAt: &past},
+			{ID: outside, Score: 0.7, PublishedAt: &past},
 			{ID: self, Score: 0.99, PublishedAt: &recent},
 		}},
 		&fakeHydrator{articles: map[uuid.UUID]models.StoredArticle{
@@ -120,7 +120,7 @@ func TestRelatedKeepsClusterMembersWhenArticleIsNotIndexed(t *testing.T) {
 		&fakeClusterReader{mates: map[uuid.UUID][]uuid.UUID{self: {mate}}},
 		&fakeSearcher{err: vector.ErrNotIndexed},
 		&fakeHydrator{articles: map[uuid.UUID]models.StoredArticle{
-			self: {ID: self}, mate: {ID: mate},
+			self: storedArticle(self, "original", time.Now()), mate: storedArticle(mate, "related", time.Now()),
 		}},
 	)
 	articles, err := service.Related(t.Context(), self, 10)
@@ -194,5 +194,15 @@ func TestRelatedReportsSearcherFailureAsUnavailable(t *testing.T) {
 
 	if _, err := service.Related(t.Context(), self, DefaultPageSize); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("err = %v, want ErrUnavailable", err)
+	}
+}
+
+func TestCoverageWindowBothDirections(t *testing.T) {
+	now := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
+	self := storedArticle(uuid.New(), "current", now)
+	for _, months := range []int{-7, 7} {
+		if nearby(self, storedArticle(uuid.New(), "unrelated", now.AddDate(0, months, 0))) {
+			t.Fatal("out of window article accepted")
+		}
 	}
 }

@@ -109,7 +109,7 @@ func (q *Queries) CompleteContentJob(ctx context.Context, arg CompleteContentJob
 
 const contentIsSufficient = `-- name: ContentIsSufficient :one
 SELECT EXISTS (
-    SELECT 1 FROM articles WHERE id = $1 AND length(btrim(content)) >= 500
+    SELECT 1 FROM published_articles WHERE id = $1 AND length(btrim(content)) >= 500
 )::boolean AS sufficient
 `
 
@@ -160,7 +160,7 @@ INSERT INTO outbox (id, type, payload)
 SELECT gen_random_uuid(),
        'article_content',
        jsonb_build_object('article_id', article.id::text)
-FROM articles AS article
+FROM published_articles AS article
 WHERE (article.content IS NULL
        OR length(btrim(article.content)) < 500)
   AND EXISTS (
@@ -262,7 +262,7 @@ SELECT article.id                    AS article_id,
        configuration.config,
        source.name                   AS source_name,
        source.type                   AS source_type
-FROM articles AS article
+FROM published_articles AS article
 JOIN sources AS source ON source.id = article.source_id
 JOIN source_configurations AS configuration
      ON configuration.source_id = article.source_id

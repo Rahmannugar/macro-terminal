@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Rahmannugar/macro-terminal/server/internal/ai"
 	"github.com/Rahmannugar/macro-terminal/server/internal/config"
@@ -250,6 +252,7 @@ func (job *Job) processBatch(
 	}
 
 	started := time.Now()
+	codes, known = boundedCodes(inputs, codes, known)
 	results, err := job.enricher.BatchEnrich(ctx, ai.BatchEnrichInput{
 		Articles:    inputs,
 		EntityCodes: codes,
@@ -347,6 +350,39 @@ func (job *Job) failBatch(
 		}
 	}
 	return nil
+}
+
+// Reserve the first slots for explicitly mentioned codes if the catalog
+// grows beyond the per-batch byte budget. Validate against the same shortlist.
+func boundedCodes(inputs []ai.EnrichInput, codes []string, known map[string]struct{}) ([]string, map[string]struct{}) {
+	const budget = 1024
+	size := 0
+	for _, code := range codes {
+		size += len(code) + 2
+	}
+	if size <= budget {
+		return codes, known
+	}
+	mentions := map[string]bool{}
+	for _, a := range inputs {
+		for _, word := range strings.FieldsFunc(strings.ToUpper(a.Title+" "+a.Content), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+			mentions[word] = true
+		}
+	}
+	subset := map[string]struct{}{}
+	var list []string
+	size = 0
+	for _, priority := range []bool{true, false} {
+		for _, code := range codes {
+			if mentions[code] != priority || size+len(code)+2 > budget {
+				continue
+			}
+			list = append(list, code)
+			subset[code] = struct{}{}
+			size += len(code) + 2
+		}
+	}
+	return list, subset
 }
 
 func (job *Job) entityUniverse(ctx context.Context) (map[string]struct{}, []string, error) {

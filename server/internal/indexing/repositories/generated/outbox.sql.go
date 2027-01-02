@@ -14,13 +14,8 @@ import (
 
 const articlesForRebuild = `-- name: ArticlesForRebuild :many
 SELECT article.id, article.title, coalesce(article.content, '') AS content, article.published_at
-FROM articles AS article
+FROM published_articles AS article
 WHERE article.id > $1::uuid
-  AND EXISTS (
-      SELECT 1
-      FROM article_enrichments AS enrichment
-      WHERE enrichment.article_id = article.id
-  )
 ORDER BY article.id
 LIMIT $2
 `
@@ -198,13 +193,8 @@ INSERT INTO outbox (id, type, payload)
 SELECT gen_random_uuid(),
        'article_index',
        jsonb_build_object('article_id', article.id::text)
-FROM articles AS article
-WHERE EXISTS (
-        SELECT 1
-        FROM article_enrichments AS enrichment
-        WHERE enrichment.article_id = article.id
-    )
-  AND NOT EXISTS (
+FROM published_articles AS article
+WHERE NOT EXISTS (
         SELECT 1
         FROM outbox AS queued
         WHERE queued.type = 'article_index'
@@ -287,7 +277,7 @@ func (q *Queries) FailOutboxJobPermanently(ctx context.Context, arg FailOutboxJo
 
 const getArticleForIndexing = `-- name: GetArticleForIndexing :one
 SELECT id, title, coalesce(content, '') AS content, published_at
-FROM articles
+FROM published_articles
 WHERE id = $1
 `
 

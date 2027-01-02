@@ -58,8 +58,8 @@ func TestEnrichSendsStructuredRequestAndParsesResult(t *testing.T) {
 		t.Errorf("response mime type = %q, want application/json", received.GenerationConfig.ResponseMimeType)
 	}
 	if received.GenerationConfig.ResponseSchema.Type != "object" ||
-		len(received.GenerationConfig.ResponseSchema.Required) != 3 {
-		t.Errorf("response schema = %+v, want an object requiring the three fields", received.GenerationConfig.ResponseSchema)
+		len(received.GenerationConfig.ResponseSchema.Required) != 1 || received.GenerationConfig.ResponseSchema.Required[0] != "entities" {
+		t.Errorf("response schema = %+v, want an object requiring only entities", received.GenerationConfig.ResponseSchema)
 	}
 	prompt := received.Contents[0].Parts[0].Text
 	if !strings.Contains(prompt, "Fed holds rates steady") ||

@@ -26,22 +26,16 @@ const (
 	// requests to one host, layered on top of the fetcher's spacing.
 	backfillPacingSeconds = 1
 	// binanceMaxBars is the most klines one Binance request may return.
-	binanceMaxBars = 1000
-	// biquoteMinuteBars is how many 1-minute slots one biquote window
-	// covers. Minute history is a short rolling buffer, so wide windows
-	// cross it in a few passes without ever risking the response ceiling.
-	biquoteMinuteBars = 4320
-	// biquoteDailyBars is how many daily slots one biquote window covers.
-	// A response tops out at 500 bars, so windows must stay below it.
-	biquoteDailyBars = 400
-	// biquoteLimit is the limit query on windowed biquote requests: the
-	// response ceiling, kept above every window so no boundary bar is cut.
-	biquoteLimit = 500
+	binanceMaxBars    = 1000
+	biquoteMinuteBars = 300
+	biquoteDailyBars  = 500
 )
 
 // BackfillCandleStore is the candle storage and gap bookkeeping the
 // backfill job needs; the market repository implements it.
 type BackfillCandleStore interface {
+	ObserveBiquote(context.Context, time.Time, map[uuid.UUID]time.Time, []uuid.UUID) error
+	BiquoteFloor(context.Context, marketmodels.BackfillClaim, int32) (time.Time, error)
 	ClaimBackfillWindow(context.Context, marketmodels.BackfillClaim, time.Duration) (bool, error)
 	RecoverBackfillWindow(context.Context, marketmodels.BackfillClaim, time.Duration) (marketmodels.TimeWindow, bool, error)
 	RenewBackfillWindow(context.Context, marketmodels.BackfillClaim) error
@@ -63,12 +57,6 @@ type BackfillCandleStore interface {
 	) ([]marketmodels.TimeWindow, error)
 }
 
-// BackfillJob walks stored candle history and refetches the windows that
-// are missing: the first pass loads the configured depth of history, and
-// later passes refill holes the live runner never reaches. A window the
-// provider answers with no bars (a closed market, history that predates
-// the provider) is recorded once so the next pass moves on instead of
-// refetching it forever.
 type BackfillJob struct {
 	Parallel       int
 	configurations ConfigurationSource
@@ -181,12 +169,13 @@ func (job *BackfillJob) backfill(ctx context.Context) {
 	for _, sources := range hosts {
 		group.Go(func() error {
 			stats := backfillStats{}
+			closed := job.observeBiquote(ctx, sources, pairIDs)
 			for _, configuration := range sources {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
 				stats.configurations++
-				job.backfillConfiguration(ctx, configuration, pairIDs, &stats)
+				job.backfillConfiguration(ctx, configuration, pairIDs, closed, &stats)
 			}
 			results <- stats
 			return nil
@@ -224,7 +213,7 @@ type candleMetadata struct {
 func (job *BackfillJob) backfillConfiguration(
 	ctx context.Context,
 	configuration models.SourceConfigurationWithSource,
-	pairIDs map[string]uuid.UUID,
+	pairIDs map[string]uuid.UUID, closed map[uuid.UUID]time.Time,
 	stats *backfillStats,
 ) {
 	var document struct {
@@ -281,13 +270,27 @@ func (job *BackfillJob) backfillConfiguration(
 		return
 	}
 
-	now := job.now()
+	now := job.now().UTC().Truncate(interval)
 	horizon := marketmodels.TimeWindow{From: now.AddDate(0, 0, -days), To: now}
 	claim := marketmodels.BackfillClaim{
 		ConfigurationID: configuration.ID,
 		EntityPairID:    pairID,
 		Timeframe:       metadata.Timeframe,
 		AttemptID:       uuid.New(),
+	}
+	claim.Provider = metadata.Provider
+	claim.Symbol = metadata.PairSymbol
+	if metadata.Provider == "biquote" {
+		floor, err := job.candles.BiquoteFloor(ctx, claim, int32(maxBars-1))
+		if err != nil {
+			job.logWindowError(ctx, configuration, claim, "history_start_failed", err)
+			return
+		}
+		claim.Snapshot = floor.IsZero()
+		horizon.From = laterTime(horizon.From, floor)
+		if last, ok := closed[pairID]; ok {
+			horizon.To = earlierTime(horizon.To, last.UTC().Truncate(interval).Add(interval))
+		}
 	}
 	recovered, reclaimed, err := job.candles.RecoverBackfillWindow(ctx, claim, job.timeout)
 	if err != nil {
@@ -301,8 +304,13 @@ func (job *BackfillJob) backfillConfiguration(
 			return
 		}
 		used++
+		if claim.Snapshot {
+			return
+		}
 	}
-
+	if !horizon.From.Before(horizon.To) {
+		return
+	}
 	window, due, err := job.uncoveredWindow(ctx, claim, horizon, interval)
 	if err != nil {
 		job.logWindowError(ctx, configuration, claim, "gap_scan_failed", err)
@@ -310,6 +318,10 @@ func (job *BackfillJob) backfillConfiguration(
 	}
 	if !due {
 		return
+	}
+	// After a long outage, start with the bars still available at the provider.
+	if claim.Provider == "biquote" && window.To.Sub(window.From) > time.Duration(maxBars)*interval {
+		claim.Snapshot = true
 	}
 	for ; used < backfillWindowsPerConfiguration && window.From.Before(window.To); used++ {
 		if ctx.Err() != nil {
@@ -322,6 +334,9 @@ func (job *BackfillJob) backfillConfiguration(
 		claim.Window = marketmodels.TimeWindow{
 			From: window.From,
 			To:   earlierTime(window.From.Add(time.Duration(maxBars)*interval), window.To),
+		}
+		if claim.Snapshot {
+			claim.Window = window
 		}
 		claimed, err := job.candles.ClaimBackfillWindow(ctx, claim, job.timeout)
 		if err != nil {
@@ -349,6 +364,7 @@ func (job *BackfillJob) uncoveredWindow(
 	if err != nil {
 		return marketmodels.TimeWindow{}, false, fmt.Errorf("read empty window checks: %w", err)
 	}
+	checks = append(checks, fxClosures(claim, bounds)...)
 	window, due := largestUncovered(gaps, checks)
 	return window, due, nil
 }
@@ -375,9 +391,18 @@ func windowedConfiguration(
 	query := target.Query()
 	switch provider {
 	case "biquote":
-		query.Set("limit", strconv.Itoa(biquoteLimit))
-		query.Set("from", from.UTC().Format(time.RFC3339))
-		query.Set("to", to.UTC().Format(time.RFC3339))
+		limit := biquoteDailyBars
+		if query.Get("interval") == "1m" {
+			limit = biquoteMinuteBars
+		}
+		query.Set("limit", strconv.Itoa(limit))
+		if from.IsZero() {
+			query.Del("from")
+			query.Del("to")
+		} else {
+			query.Set("from", from.UTC().Format(time.RFC3339))
+			query.Set("to", to.UTC().Format(time.RFC3339))
+		}
 	case "binance":
 		query.Del("limit")
 		query.Set("startTime", strconv.FormatInt(from.UnixMilli(), 10))
@@ -456,4 +481,24 @@ func subtractCheck(
 		}
 	}
 	return result
+}
+
+// Use only the interior of the FX weekend. Friday and Sunday edges
+// depend on the session and daylight saving. Daily labels can differ.
+func fxClosures(claim marketmodels.BackfillClaim, bounds marketmodels.TimeWindow) []marketmodels.TimeWindow {
+	if claim.Provider != "biquote" || claim.Timeframe != "1min" {
+		return nil
+	}
+	switch claim.Symbol {
+	case "EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF", "USD/CAD", "AUD/USD", "NZD/USD", "EUR/GBP", "EUR/JPY", "EUR/CHF", "GBP/JPY", "AUD/JPY", "AUD/NZD", "CAD/JPY", "NZD/JPY":
+	default:
+		return nil
+	}
+	day := bounds.From.UTC().Truncate(24 * time.Hour)
+	day = day.AddDate(0, 0, int(time.Saturday-day.Weekday()))
+	var closed []marketmodels.TimeWindow
+	for ; day.Before(bounds.To); day = day.AddDate(0, 0, 7) {
+		closed = append(closed, marketmodels.TimeWindow{From: day, To: day.Add(24 * time.Hour)})
+	}
+	return closed
 }
